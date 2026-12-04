@@ -8,7 +8,10 @@ authors = [
 ]
 requires-python = ">=3.12"
 dependencies = [
-    "PySide6>=6.7",
+    # 6.11.2 fixes a macOS 27 crash on tray-icon activation: Qt read
+    # NSApp.currentEvent.clickCount when AppKit had delivered a KitDefined
+    # event from the status item's gesture recognizer, which raises.
+    "PySide6>=6.11.2,<6.12",
     "rapidfuzz>=3.9",
     # macOS platform backend (pyobjc)
     "pyobjc-core>=10.0; sys_platform == 'darwin'",
