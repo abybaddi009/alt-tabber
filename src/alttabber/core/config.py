@@ -6,6 +6,7 @@ read them uniformly.
 
 from __future__ import annotations
 
+import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -15,6 +16,20 @@ except ModuleNotFoundError:  # pragma: no cover - py<3.11 fallback
     import tomli as tomllib  # type: ignore[no-redef]
 
 from .paths import config_file
+
+SCHEMA_VERSION = 1
+
+
+class ConfigError(ValueError):
+    """Configuration file is unreadable, invalid, or from a newer schema."""
+
+
+@dataclass
+class ModeDef:
+    """External script mode: an executable speaking the NDJSON mode protocol."""
+
+    name: str
+    command: list[str]
 
 
 @dataclass
@@ -66,11 +81,49 @@ SCREEN_PREFERENCES = ("active", "pointer")
 UI_SIZES = ("small", "medium", "large")
 
 
+THEME_MATERIALS = ("solid", "glass")
+THEME_SOURCES = ("auto", "hyprland", "none")
+
+
+@dataclass
+class ThemeConfig:
+    # Optional TOML/JSON overlay palette file (e.g. generated from the
+    # desktop shell's theme). Empty keeps the built-in dark overlay colors.
+    palette_file: str = ""
+    # "solid": opaque overlay chrome everywhere. "glass": macOS-only native
+    # NSVisualEffectView vibrancy behind a translucent tint; falls back to
+    # solid on other platforms, unsupported systems, or Reduce Transparency.
+    material: str = "solid"
+    # Automatic palette matching: "auto" discovers the newest valid shell/
+    # wallpaper palette file (Quickshell, matugen, wallust, pywal) and then
+    # falls back to Hyprland's active border accent; "hyprland" uses only the
+    # border accent; "none" disables automatic matching (palette_file still
+    # wins when set).
+    source: str = "auto"
+    # Extra palette file paths or globs searched before the built-in
+    # candidate list. Empty uses only the built-in candidates.
+    palette_candidates: list[str] = field(default_factory=list)
+
+
+@dataclass
+class HyprlandConfig:
+    # When False, Alt-Tabber still serves the event FIFO and --ipc but does
+    # not install its own Hyprland Lua keybinds, so a shell (Quickshell) can
+    # own bind declarations. Window rules for Alt-Tabber's own surfaces are
+    # still managed by Alt-Tabber.
+    install_binds: bool = True
+
+
 @dataclass
 class Config:
     hotkeys: HotkeyBindings = field(default_factory=HotkeyBindings)
     palette: PaletteConfig = field(default_factory=PaletteConfig)
     switcher: SwitcherConfig = field(default_factory=SwitcherConfig)
+    theme: ThemeConfig = field(default_factory=ThemeConfig)
+    hyprland: HyprlandConfig = field(default_factory=HyprlandConfig)
+    # Whether the resident app creates a tray icon. Disable when a desktop
+    # shell (Quickshell) already provides the system tray.
+    show_tray: bool = True
     # If True, alttabber quits when the tray is removed rather than staying resident.
     quit_on_tray_close: bool = False
     # If True, poll the frontmost window/app periodically and update MRU
@@ -91,6 +144,28 @@ class Config:
     # Eclipse/SWT's "PartRenderingEngine's limbo" shell that backs DBeaver).
     # Empty by default -- users add their own entries via Settings.
     excluded_window_titles: list[str] = field(default_factory=list)
+    # Version of the on-disk config schema. Written by save_config; a newer
+    # major version is refused rather than partially interpreted.
+    schema_version: int = SCHEMA_VERSION
+    # External script modes, keyed by mode name (``alt-tabber --mode NAME``).
+    modes: dict[str, ModeDef] = field(default_factory=dict)
+
+
+def _parse_mode_command(name: str, raw: object) -> list[str]:
+    if isinstance(raw, str):
+        try:
+            command = shlex.split(raw)
+        except ValueError as exc:
+            raise ConfigError(f"modes.{name}.command: {exc}") from exc
+    elif isinstance(raw, list) and all(isinstance(part, str) for part in raw):
+        command = list(raw)
+    else:
+        raise ConfigError(
+            f"modes.{name}.command must be a string or an array of strings"
+        )
+    if not command:
+        raise ConfigError(f"modes.{name}.command must not be empty")
+    return command
 
 
 def load_config(path: Path | None = None) -> Config:
@@ -99,12 +174,30 @@ def load_config(path: Path | None = None) -> Config:
     path = path or config_file()
     if not path.exists():
         return cfg
-    with path.open("rb") as fh:
-        data = tomllib.load(fh)
+    try:
+        with path.open("rb") as fh:
+            data = tomllib.load(fh)
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise ConfigError(f"could not read {path}: {exc}") from exc
     return _merge(cfg, data)
 
 
 def _merge(cfg: Config, data: dict) -> Config:
+    version = data.get("schema_version", SCHEMA_VERSION)
+    if isinstance(version, bool) or not isinstance(version, int):
+        raise ConfigError("schema_version must be an integer")
+    if version != SCHEMA_VERSION:
+        if version > SCHEMA_VERSION:
+            raise ConfigError(
+                f"config schema_version {version} is newer than supported "
+                f"({SCHEMA_VERSION}); upgrade Alt-Tabber"
+            )
+        raise ConfigError(
+            f"unsupported config schema_version {version} "
+            f"(supported: {SCHEMA_VERSION})"
+        )
+    cfg.schema_version = version
+
     hk = data.get("hotkeys")
     if isinstance(hk, dict):
         if "launcher" in hk:
@@ -136,6 +229,27 @@ def _merge(cfg: Config, data: dict) -> Config:
 
     if "quit_on_tray_close" in data:
         cfg.quit_on_tray_close = bool(data["quit_on_tray_close"])
+    if "show_tray" in data:
+        cfg.show_tray = bool(data["show_tray"])
+
+    theme = data.get("theme")
+    if isinstance(theme, dict):
+        if "palette_file" in theme:
+            cfg.theme.palette_file = str(theme["palette_file"])
+        if "material" in theme and str(theme["material"]) in THEME_MATERIALS:
+            cfg.theme.material = str(theme["material"])
+        if "source" in theme and str(theme["source"]) in THEME_SOURCES:
+            cfg.theme.source = str(theme["source"])
+        candidates = theme.get("palette_candidates")
+        if isinstance(candidates, list):
+            cfg.theme.palette_candidates = [
+                str(path).strip()
+                for path in candidates
+                if isinstance(path, str) and path.strip()
+            ]
+    hypr = data.get("hyprland")
+    if isinstance(hypr, dict) and "install_binds" in hypr:
+        cfg.hyprland.install_binds = bool(hypr["install_binds"])
     if "monitor_focus" in data:
         cfg.monitor_focus = bool(data["monitor_focus"])
 
@@ -147,6 +261,19 @@ def _merge(cfg: Config, data: dict) -> Config:
         cfg.excluded_window_titles = [
             str(t) for t in data["excluded_window_titles"] if str(t).strip()
         ]
+
+    modes = data.get("modes")
+    if modes is not None and not isinstance(modes, dict):
+        raise ConfigError("modes must be a table")
+    if isinstance(modes, dict):
+        for name, spec in modes.items():
+            if not isinstance(name, str) or not name.strip():
+                raise ConfigError("mode names must be non-empty strings")
+            raw_command = spec.get("command") if isinstance(spec, dict) else spec
+            cfg.modes[name] = ModeDef(
+                name=name,
+                command=_parse_mode_command(name, raw_command),
+            )
     return cfg
 
 
@@ -157,7 +284,9 @@ def save_config(cfg: Config, path: Path | None = None) -> None:
     lines = [
         "# Alt-Tabber configuration. Edit and use Reload config from the tray.",
         "",
+        f"schema_version = {int(cfg.schema_version)}",
         f"quit_on_tray_close = {'true' if cfg.quit_on_tray_close else 'false'}",
+        f"show_tray = {'true' if cfg.show_tray else 'false'}",
         f"monitor_focus = {'true' if cfg.monitor_focus else 'false'}",
         f'screen_preference = {_toml_str(cfg.screen_preference)}',
         f'ui_size = {_toml_str(cfg.ui_size)}',
@@ -181,7 +310,29 @@ def save_config(cfg: Config, path: Path | None = None) -> None:
         f"show_previews = {'true' if cfg.switcher.show_previews else 'false'}",
         f'theme = {_toml_str(cfg.switcher.theme)}',
         "",
+        "[theme]",
+        f'palette_file = {_toml_str(cfg.theme.palette_file)}',
+        f'material = {_toml_str(cfg.theme.material)}',
+        f'source = {_toml_str(cfg.theme.source)}',
+        "palette_candidates = ["
+        + ", ".join(_toml_str(p) for p in cfg.theme.palette_candidates)
+        + "]",
+        "",
+        "[hyprland]",
+        f"install_binds = {'true' if cfg.hyprland.install_binds else 'false'}",
+        "",
     ]
+    if cfg.modes:
+        for name, mode in cfg.modes.items():
+            lines.extend(
+                [
+                    f"[modes.{_toml_str(name)}]",
+                    "command = ["
+                    + ", ".join(_toml_str(part) for part in mode.command)
+                    + "]",
+                    "",
+                ]
+            )
     path.write_text("\n".join(lines))
 
 

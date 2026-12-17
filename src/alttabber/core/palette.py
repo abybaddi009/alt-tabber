@@ -54,13 +54,11 @@ from .screens import target_screen
 from .sources import load_sources
 from .switcher import _FlowContainer, _ItemWidget, _WindowEntry
 from .theme import (
-    OVERLAY_BG,
-    OVERLAY_FIELD_BORDER,
-    OVERLAY_HOVER,
-    OVERLAY_PANEL_BG,
-    OVERLAY_SEPARATOR,
-    OVERLAY_TEXT,
+    OverlayPalette,
     Tokens,
+    glass_enabled_for,
+    glass_overlay_palette,
+    overlay_palette_from_config,
     ui_scale,
 )
 
@@ -146,8 +144,13 @@ class _OverviewGrid(QWidget):
     activate_window = Signal(int)  # window_id
     close_window = Signal(int)  # window_id
 
-    def __init__(self, scale: float = 1.0) -> None:
+    def __init__(
+        self,
+        scale: float = 1.0,
+        overlay: OverlayPalette | None = None,
+    ) -> None:
         super().__init__()
+        self._overlay = overlay or OverlayPalette()
         self._entries: list[_WindowEntry] = []
         self._previews: dict[int, QPixmap] = {}
         self._scale = scale
@@ -167,7 +170,7 @@ class _OverviewGrid(QWidget):
         self._container = _FlowContainer()
         self._container.setObjectName("overviewBox")
         self._container.setStyleSheet(
-            f"#overviewBox{{background:{OVERLAY_PANEL_BG};border-radius:12px;}}"
+            f"#overviewBox{{background:{self._overlay.panel};border-radius:12px;}}"
         )
         margin = int(_CONTAINER_MARGIN * scale)
         gap = int(_TILE_GAP * scale)
@@ -182,6 +185,12 @@ class _OverviewGrid(QWidget):
         lay.addWidget(self._container, stretch=1, alignment=Qt.AlignCenter)
 
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+
+    def set_overlay_palette(self, overlay: OverlayPalette) -> None:
+        self._overlay = overlay
+        self._container.setStyleSheet(
+            f"#overviewBox{{background:{overlay.panel};border-radius:12px;}}"
+        )
 
     def set_scale(self, scale: float) -> None:
         """Update the UI size scale and re-layout tiles.
@@ -319,6 +328,7 @@ class _OverviewGrid(QWidget):
                     preview_size=(pw, ph),
                     scale=self._scale,
                     closable=True,
+                    overlay=self._overlay,
                 )
                 tile._signature = signature  # type: ignore[attr-defined]
                 tile.clicked.connect(lambda t=tile: self._on_tile_clicked(t))
@@ -354,10 +364,22 @@ class PaletteWindow(QWidget):
     activate_window = Signal(int)  # window_id
     launch_app = Signal(str)        # bundle_path
     activate_app = Signal(str)     # bundle_id
+    # A result was chosen (before the window hides), or the palette was
+    # dismissed without choosing. Used by one-shot CLI and control clients.
+    selection_made = Signal(object)  # Result
+    dismissed = Signal()
 
     def __init__(self, config: Config) -> None:
         super().__init__()
         self.config = config
+        self._glass_requested = glass_enabled_for(config)
+        base_overlay = overlay_palette_from_config(config)
+        self._overlay = (
+            glass_overlay_palette(base_overlay)
+            if self._glass_requested
+            else base_overlay
+        )
+        self._mode = "all"
         self._results: list[Result] = []
         self._window_provider: WindowProvider | None = None
         self._app_provider: AppProvider | None = None
@@ -390,6 +412,7 @@ class PaletteWindow(QWidget):
             | Qt.WindowStaysOnTopHint
             | Qt.Tool
         )
+        self.setWindowTitle("Alt-Tabber")
         self.setAttribute(Qt.WA_ShowWithoutActivating, False)
         self.setAttribute(Qt.WA_DeleteOnClose, False)
 
@@ -424,8 +447,8 @@ class PaletteWindow(QWidget):
         self._list.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
 
         # --- Overview grid ---
-        self._overview = _OverviewGrid(scale=self._scale)
-        self._overview.activate_window.connect(self.activate_window)
+        self._overview = _OverviewGrid(scale=self._scale, overlay=self._overlay)
+        self._overview.activate_window.connect(self._on_overview_activate)
         self._overview.close_window.connect(self._on_close_window)
 
         # --- Layout ---
@@ -451,7 +474,7 @@ class PaletteWindow(QWidget):
         QApplication.instance().installEventFilter(self)
 
         self.setStyleSheet(
-            f"PaletteWindow{{background:{OVERLAY_BG};border-radius:16px;}}"
+            f"PaletteWindow{{background:{self._overlay.background};border-radius:16px;}}"
         )
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         # Plain QWidgets don't paint a stylesheet ``background`` on their own
@@ -480,27 +503,34 @@ class PaletteWindow(QWidget):
         scale = ui_scale(self.config.ui_size)
         self._scale = scale
         tokens = self._tokens
+        ov = self._overlay
+        accent = ov.accent or tokens.accent
+        accent_text = ov.accent_text or tokens.accent_text
+        self._overview.set_overlay_palette(ov)
+        self.setStyleSheet(
+            f"PaletteWindow{{background:{ov.background};border-radius:16px;}}"
+        )
 
         field_font_px = max(11, round(15 * scale))
         field_pad_v = max(6, round(10 * scale))
         field_pad_h = max(10, round(14 * scale))
         self._field.setStyleSheet(
-            f"QLineEdit{{background:{OVERLAY_PANEL_BG};border:1px solid {OVERLAY_FIELD_BORDER};"
+            f"QLineEdit{{background:{ov.field_bg};border:1px solid {ov.field_border};"
             f"border-radius:12px;padding:{field_pad_v}px {field_pad_h}px;"
-            f"font-size:{field_font_px}px;color:{OVERLAY_TEXT};"
-            f"selection-background-color:{tokens.accent};}}"
-            f"QLineEdit:focus{{border-color:{tokens.accent};}}"
+            f"font-size:{field_font_px}px;color:{ov.text};"
+            f"selection-background-color:{accent};}}"
+            f"QLineEdit:focus{{border-color:{accent};}}"
         )
 
         list_font_px = max(10, round(13 * scale))
         item_pad_v = max(4, round(6 * scale))
         item_pad_h = max(6, round(8 * scale))
         self._list.setStyleSheet(
-            f"#resultsBox{{background:{OVERLAY_PANEL_BG};border:none;border-radius:12px;"
-            f"outline:0;color:{OVERLAY_TEXT};font-size:{list_font_px}px;padding:6px;}}"
+            f"#resultsBox{{background:{ov.panel};border:none;border-radius:12px;"
+            f"outline:0;color:{ov.text};font-size:{list_font_px}px;padding:6px;}}"
             f"QListWidget::item{{padding:{item_pad_v}px {item_pad_h}px;border-radius:6px;}}"
-            f"QListWidget::item:selected{{background:{tokens.accent};color:{tokens.accent_text};}}"
-            f"QListWidget::item:hover:!selected{{background:{OVERLAY_HOVER};}}"
+            f"QListWidget::item:selected{{background:{accent};color:{accent_text};}}"
+            f"QListWidget::item:hover:!selected{{background:{ov.hover};}}"
         )
         icon_px = max(16, round(20 * scale))
         self._list.setIconSize(QSize(icon_px, icon_px))
@@ -531,7 +561,7 @@ class PaletteWindow(QWidget):
 
     # ---- show / hide ----
 
-    def show_palette(self) -> None:
+    def show_palette(self, initial_query: str = "", mode: str = "all") -> None:
         # Collection behavior must be set before positioning/showing:
         # flipping CanJoinAllSpaces on an already-positioned NSWindow makes
         # AppKit snap it onto the current main screen, discarding the frame.
@@ -542,16 +572,23 @@ class PaletteWindow(QWidget):
             from ..platform.macos.overlay import prepare_for_fullscreen
 
             fullscreen = prepare_for_fullscreen(self)
+        self._mode = mode if mode in ("all", "apps", "windows") else "all"
+        # Re-read the overlay palette so a live theme/config reload and
+        # wallpaper palette updates apply the next time the palette opens.
+        self._resolve_overlay_palette()
         # Pick up a live ui_size change from Settings (no app restart) so
         # the new scale applies the next time the palette opens.
         self._apply_size_scale()
-        self._field.clear()
+        self._field.blockSignals(True)
+        self._field.setText(initial_query)
+        self._field.blockSignals(False)
+        self._reset_selection(initial_query)
         # Drop last session's previews; tiles show app icons until this
         # session's captures stream in (started after show(), below).
         self._preview_loader.cancel()
         self._tile_previews_cache = {}
         self._refresh_timer.stop()
-        self._refresh("")
+        self._refresh(initial_query)
         current = self.screen() if hasattr(self, "screen") else None
         screen = target_screen(
             self.config.screen_preference, current, self._window_provider
@@ -580,6 +617,17 @@ class PaletteWindow(QWidget):
         self.raise_()
         self.activateWindow()
         self._field.setFocus()
+        self._apply_glass_surface()
+        if sys.platform.startswith("linux"):
+            # xdg-activation can lose the race with the first map; make the
+            # compositor focus the palette explicitly or the arrow keys keep
+            # going to the window underneath.
+            from ..platform.hyprland.overlay import ensure_focused
+
+            QTimer.singleShot(
+                25,
+                lambda: ensure_focused(self.windowTitle()) if self.isVisible() else False,
+            )
         # After show(): Qt has (re)set the window level from the window
         # flags, so re-assert the above-fullscreen level now, or the palette
         # stays below the fullscreen app's Space and never appears over it.
@@ -589,13 +637,54 @@ class PaletteWindow(QWidget):
             raise_to_overlay_level(self)
         self._start_preview_capture()
 
+    def _resolve_overlay_palette(self) -> None:
+        base = overlay_palette_from_config(self.config)
+        self._glass_requested = glass_enabled_for(self.config)
+        self._overlay = (
+            glass_overlay_palette(base) if self._glass_requested else base
+        )
+
+    def _apply_glass_surface(self) -> None:
+        if sys.platform != "darwin":
+            return
+        from ..platform.macos.glass import apply_glass
+
+        active = apply_glass(self, enabled=self._glass_requested, radius=16.0)
+        if self._glass_requested and not active:
+            # Native vibrancy failed despite preflight; fall back to solid
+            # chrome rather than leaving an unblurred translucent tint.
+            self._glass_requested = False
+            self._overlay = overlay_palette_from_config(self.config)
+            self._apply_size_scale()
+
     def hide_palette(self) -> None:
         self._refresh_timer.stop()
         self._preview_loader.cancel()
         self._preview_flush_timer.stop()
         self.hide()
+        self.dismissed.emit()
 
     # ---- events ----
+
+    def _handle_navigation_key(self, key: int) -> bool:
+        """Move the results/overview selection for Up/Down.
+
+        Shared by the search-field filter and the window-level handler so the
+        keys still work if the field momentarily does not own Qt focus.
+        """
+        if key not in (Qt.Key_Up, Qt.Key_Down):
+            return False
+        n = self._list.count()
+        if n == 0:
+            return True
+        row = self._list.currentRow()
+        if key == Qt.Key_Up:
+            row = row - 1 if row > 0 else n - 1
+        else:
+            row = row + 1 if row < n - 1 else 0
+        self._list.setCurrentRow(row)
+        self._sync_overview_highlight()
+        return True
 
     def eventFilter(self, obj, event):
         if obj is self._field and event.type() == QEvent.KeyPress:
@@ -603,15 +692,7 @@ class PaletteWindow(QWidget):
             if key == Qt.Key_Escape:
                 self.hide_palette()
                 return True
-            if key in (Qt.Key_Up, Qt.Key_Down):
-                row = self._list.currentRow()
-                n = self._list.count()
-                if key == Qt.Key_Up:
-                    row = row - 1 if row > 0 else n - 1
-                else:
-                    row = row + 1 if row < n - 1 else 0
-                self._list.setCurrentRow(row)
-                self._sync_overview_highlight()
+            if self._handle_navigation_key(key):
                 return True
         # Arm overview hover-highlighting on the first real mouse move over
         # the palette window. ``enterEvent`` fires for a tile that merely
@@ -632,7 +713,20 @@ class PaletteWindow(QWidget):
         if event.key() == Qt.Key_Escape:
             self.hide_palette()
             return
+        if self._handle_navigation_key(event.key()):
+            return
         super().keyPressEvent(event)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        # The compositor may grant focus without restoring the child focus
+        # widget; typing must always land in the search field.
+        if (
+            event.type() == QEvent.ActivationChange
+            and self.isActiveWindow()
+            and self.focusWidget() is None
+        ):
+            self._field.setFocus()
 
     def _reset_selection(self, _text: str) -> None:
         if self._list.count() > 0:
@@ -664,7 +758,7 @@ class PaletteWindow(QWidget):
         """
         if self._window_provider is None:
             return
-        if not self.config.palette.overview_enabled:
+        if not self.config.palette.overview_enabled or self._mode == "apps":
             return
         ids = [
             w.window_id
@@ -757,6 +851,10 @@ class PaletteWindow(QWidget):
                 self._results.extend(src.search(text))
             except Exception:
                 continue
+        if self._mode == "windows":
+            self._results = [r for r in self._results if r.is_window]
+        elif self._mode == "apps":
+            self._results = [r for r in self._results if not r.is_window]
         self._results = self._results[: self.config.palette.max_results]
         # --- Results list ---
         self._populate_list()
@@ -787,7 +885,7 @@ class PaletteWindow(QWidget):
             self._list.setCurrentRow(0)
 
     def _update_overview(self, text: str) -> None:
-        if not self.config.palette.overview_enabled:
+        if not self.config.palette.overview_enabled or self._mode == "apps":
             self._overview.hide()
             return
         q = text.strip().lower()
@@ -828,6 +926,33 @@ class PaletteWindow(QWidget):
             self.activate_app.emit(r.bundle_id)
         elif r.bundle_path:
             self.launch_app.emit(r.bundle_path)
+        self.selection_made.emit(r)
+        self.hide_palette()
+
+    def _on_overview_activate(self, window_id: int) -> None:
+        """A tile was clicked: activate it and report the selection."""
+        result = None
+        for r in self._results:
+            if r.is_window and r.window_id == window_id:
+                result = r
+                break
+        if result is None:
+            for w in self._all_windows:
+                if w.window_id == window_id:
+                    result = Result(
+                        name=w.window_title or w.app_name,
+                        subtitle=w.app_name,
+                        icon_path=None,
+                        score=0.0,
+                        is_window=True,
+                        window_id=w.window_id,
+                        bundle_id=w.bundle_id,
+                        app_name=w.app_name,
+                    )
+                    break
+        self.activate_window.emit(window_id)
+        if result is not None:
+            self.selection_made.emit(result)
         self.hide_palette()
 
 

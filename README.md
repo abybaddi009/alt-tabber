@@ -4,7 +4,7 @@
 
 <h1 align="center">Alt-Tabber</h1>
 
-<p align="center">The window switcher macOS should have shipped with.</p>
+<p align="center">The window switcher macOS and Hyprland should have shipped with.</p>
 
 ---
 
@@ -38,7 +38,7 @@ app, with every shortcut rebindable.
 * **Stays out of your way** — lives quietly in the menu bar, feels instant, and
   **Launch at login** is a checkbox away.
 
-Cross-platform by design: macOS today, Linux (Wayland-first) and Windows next.
+Cross-platform by design: macOS and Linux/Hyprland today, Windows next.
 
 ## Get started
 
@@ -49,6 +49,112 @@ uv run alt-tabber
 On first launch, grant **Accessibility** and **Screen Recording** permission
 when macOS asks, then restart Alt-Tabber. Accessibility lets Alt-Tabber raise and switch
 windows; Screen Recording lets it read window titles and show live previews.
+
+### Linux (Hyprland)
+
+Alt-Tabber runs natively on Hyprland 0.57+ (Wayland). The compositor owns
+global hotkeys, so the app registers its binds as Hyprland Lua keybinds at
+startup and removes them on quit. Window rules make the palette and switcher
+float above your tiled windows; no `hyprland.conf` edits are needed.
+
+Dependencies: Hyprland, Python 3.12+, and a `grim` build with foreign-toplevel
+capture (`-T`, used to screenshot individual windows) for live previews.
+Install and run:
+
+```sh
+uv sync
+uv run alt-tabber
+```
+
+Defaults are Super+A (launcher), Alt+Tab (app switcher) and Alt+\` (window
+switcher); rebind them in Settings and the new chords replace the old binds
+immediately. Alt-Tabber owns the configured switcher chords while it runs and
+releases them when it exits. It also installs
+`~/.local/share/applications/alttabber.desktop` (the tray portal needs an
+app id) and offers **Launch at login** via `~/.config/autostart`.
+For supervision and restart-on-crash, install the user service and socket
+units in `examples/` (`systemctl --user enable --now alttabber.socket
+alttabber.service`). The socket unit hands `$XDG_RUNTIME_DIR/alttabber.sock` to
+the daemon via systemd socket activation; starting a second resident instance
+takes over the first cleanly instead of duplicating binds or tray icons.
+Config files carry `schema_version = 1`; unknown newer versions are refused.
+
+#### Quickshell and the one-shot CLI
+
+On Hyprland, Quickshell is usually the shell (bar, tray, launcher, theme).
+Alt-Tabber can run alongside it as the switcher engine instead of duplicating
+the shell:
+
+```sh
+alt-tabber --list windows --format jsonl      # headless candidates (no Qt, no overlay)
+alt-tabber --show windows --format jsonl      # show once; prints the selection
+printf 'one\ntwo\n' | alt-tabber --dmenu     # dmenu-style picker; prints the chosen line
+```
+
+Exit codes are `0` selected, `1` cancelled, `2` usage/error. Stdout carries only
+results; diagnostics go to stderr. One-shot invocations do not create the
+tray, desktop entry, FIFO or hotkey binds. `--show` forwards to a live resident
+instance over `$XDG_RUNTIME_DIR/alttabber.sock` when one is running (warm
+overlay), and falls back to a one-shot overlay otherwise. `--dmenu` supports
+`--multi-select` (Shift+Enter marks, Enter accepts), `--query`, `--sep` and
+`--format jsonl`.
+
+For a Quickshell-owned shell:
+
+```toml
+# ~/.config/alttabber/config.toml
+show_tray = false
+[hyprland]
+install_binds = false   # declare binds in Quickshell; it sends events to the FIFO
+[theme]
+palette_file = "~/.config/alttabber/quickshell-palette.toml"
+```
+
+`palette_file` accepts TOML or JSON (`background`, `panel`, `text`, `muted`,
+`accent`, `accent_text`, `field_bg`, `field_border`, `hover`, `separator`, plus
+matugen names such as `surface`, `on_surface` and `primary`) and applies to the
+palette, switcher, dmenu picker and script-mode picker.
+
+Without an explicit file, `[theme] source = "auto"` (the default) matches the
+desktop automatically: it picks the newest valid palette file from Quickshell,
+matugen, wallust or pywal locations (plus any `palette_candidates` paths/globs),
+and if none exist it uses Hyprland's active border color as the accent on the
+built-in dark surface. `source = "hyprland"` restricts matching to the border
+accent; `source = "none"` disables discovery. See `HYPRLAND.md` for the exact
+search list and formats.
+
+On macOS, set `[theme] material = "glass"` (or enable **Glass overlay
+surfaces** in Settings) to render all overlays with native `NSVisualEffectView`
+blur behind a translucent tint. It respects macOS Reduce Transparency and
+falls back to the solid palette on non-macOS platforms or if vibrancy is
+unavailable. See `examples/quickshell-palette.toml` and `HYPRLAND.md` for the
+socket protocol and Quickshell bind snippet.
+
+#### Script modes
+
+Any executable can provide candidates and handle the selected action over
+newline-delimited JSON stdio. Configure a name or pass a command directly:
+
+```toml
+[modes.hello]
+command = ["python3", "/path/to/examples/modes/hello.py"]
+```
+
+```sh
+alt-tabber --mode hello --format jsonl
+alt-tabber --mode "python3 /path/to/examples/modes/hello.py"
+alt-tabber --list modes
+```
+
+Modes declare `"filter":"local"` (launcher filters) or `"filter":"mode"`
+(launcher sends `query` events). On selection, a running mode receives an
+`activate` message with the selected id(s) and replies `result`; a mode that
+exits after printing items acts as a list-only provider. Multi-select uses
+Shift+Enter. See `examples/modes/hello.py` and `HYPRLAND.md` for the full
+protocol, lifecycle and exit codes.
+
+Performance budgets are enforced with `python scripts/bench.py` (run by the
+test suite), and the manual page is `man/alt-tabber.1`.
 
 ## Make it yours
 

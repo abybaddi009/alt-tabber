@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sys
+
 from PySide6.QtCore import QTimer
 
 from ..backends.base import WindowProvider
@@ -21,7 +23,8 @@ _RETRY_DELAY_MS = 400
 def activate_window_reliably(window_provider: WindowProvider, window_id: int) -> bool:
     """Activate ``window_id`` now and re-assert it once shortly after."""
     ok = window_provider.activate_window(window_id)
-    QTimer.singleShot(
-        _RETRY_DELAY_MS, lambda: window_provider.activate_window(window_id)
-    )
+    if sys.platform == "darwin":
+        QTimer.singleShot(
+            _RETRY_DELAY_MS, lambda: window_provider.activate_window(window_id)
+        )
     return ok

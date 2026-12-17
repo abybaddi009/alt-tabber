@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import os
 import sys
+import time
 
 from PySide6.QtCore import QObject, Signal, Slot
 from PySide6.QtWidgets import QApplication, QDialog, QLabel, QPushButton, QVBoxLayout
 
-from .config import Config, load_config
+from .config import Config, ConfigError, load_config
 from .mru import MRUTracker, WindowMRUTracker
 from .tray import TrayController
 
@@ -57,6 +59,9 @@ class AltTabberApp(QObject):
         self._app_switcher: SwitcherController | None = None
         self._window_switcher: SwitcherController | None = None
         self._focus_monitor = None
+        self._providers_ready = False
+        self._control = None
+        self._control_pending = None
 
     def start(self) -> int:
         # Keep a hidden reference window so the app stays resident and can
@@ -100,44 +105,149 @@ class AltTabberApp(QObject):
                     accessibility.open_screen_recording_settings,
                 ).exec()
 
+        from .control_server import ControlServer
+
+        # Single instance: a second resident launch cleanly shuts down the
+        # previous daemon and takes over its socket, binds, and tray. When
+        # systemd socket activation started us, systemd already enforces one
+        # service instance.
+        if not _systemd_activation_pending():
+            takeover = self._takeover_existing()
+            if takeover == "managed":
+                print(
+                    "alttabber: already running under systemd; use "
+                    "'systemctl --user restart alttabber.service' to reload",
+                    file=sys.stderr,
+                )
+                return 0
+            if takeover == "failed":
+                print(
+                    "alttabber: another instance is still running; "
+                    "could not take over",
+                    file=sys.stderr,
+                )
+                return 1
+
+        self._control = ControlServer(self._handle_control, parent=self)
+        ok, error = self._control.start()
+        if not ok:
+            print(
+                f"alttabber: control socket unavailable: {error}",
+                file=sys.stderr,
+            )
+            self._control = None
+            return 1
+
         # Build the pre-built palette window (hidden until the hotkey fires).
         self._build_palette()
 
-        self._tray = TrayController(self.qt_app)
-        self._tray.about_clicked.connect(self._on_about)
-        self._tray.settings_clicked.connect(self._on_settings)
-        self._tray.reload_clicked.connect(self._on_reload)
-        self._tray.quit_clicked.connect(self.qt_app.quit)
+        if self.config.show_tray:
+            self._tray = TrayController(self.qt_app)
+            self._tray.about_clicked.connect(self._on_about)
+            self._tray.settings_clicked.connect(self._on_settings)
+            self._tray.reload_clicked.connect(self._on_reload)
+            self._tray.quit_clicked.connect(self.qt_app.quit)
 
-        if not QSystemTrayIcon_isAvailable():
-            print(
-                "Warning: no system tray available; Alt-Tabber will run headless.",
-                file=sys.stderr,
-            )
+            if not QSystemTrayIcon_isAvailable():
+                print(
+                    "Warning: no system tray available; Alt-Tabber will run headless.",
+                    file=sys.stderr,
+                )
 
+        import signal
+
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            try:
+                signal.signal(sig, lambda *_: self.qt_app.quit())
+            except (ValueError, OSError):
+                pass
+
+        self.qt_app.aboutToQuit.connect(self._shutdown)
         return self.qt_app.exec()
+
+    def _takeover_existing(self) -> str:
+        """Handle an already-running resident instance.
+
+        Returns ``"none"`` when no daemon is listening, ``"taken"`` when the
+        previous unmanaged daemon shut down cleanly, ``"managed"`` when the
+        live instance was started by systemd (use ``systemctl --user restart``
+        instead of fighting the socket unit), or ``"failed"`` if it did not
+        exit in time.
+        """
+        from . import control
+
+        response = control.request({"cmd": "ping"}, wait_timeout=0.5)
+        if response is None:
+            return "none"
+        if response.get("adopted"):
+            return "managed"
+        control.request({"cmd": "shutdown"}, wait_timeout=1.0)
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if control.request({"cmd": "ping"}, wait_timeout=0.2) is None:
+                return "taken"
+            time.sleep(0.05)
+        return "failed"
+
+    @Slot()
+    def _shutdown(self) -> None:
+        """Remove compositor-side bindings and rules before the app exits."""
+        if self._focus_monitor is not None:
+            try:
+                self._focus_monitor.stop()
+            except Exception:
+                pass
+            self._focus_monitor = None
+        if self._hotkey_provider is not None:
+            try:
+                self._hotkey_provider.stop()
+            except Exception:
+                pass
+        if self._control is not None:
+            try:
+                self._control.stop()
+            except Exception:
+                pass
+            self._control = None
+        if sys.platform.startswith("linux"):
+            try:
+                from ..platform.hyprland import rules
+
+                rules.clear_rules()
+            except Exception:
+                pass
 
     def _build_palette(self) -> None:
         from .palette import PaletteWindow
 
+        from .engine import ProviderUnavailable, build_providers
+
         self._palette = PaletteWindow(self.config)
+        self._palette.selection_made.connect(self._on_palette_selection)
+        self._palette.dismissed.connect(self._on_palette_dismissed)
 
-        if sys.platform == "darwin":
-            from ..platform.macos.apps import MacAppProvider
-            from ..platform.macos.windows import MacWindowProvider
-            from ..platform.macos.hotkeys import MacHotkeyProvider
-
-            self._window_provider = MacWindowProvider()
-            self._window_provider.set_excluded_titles(self.config.excluded_window_titles)
-            self._app_provider = MacAppProvider()
-            self._hotkey_provider = MacHotkeyProvider()
-        else:
-            print(
-                f"Warning: no platform backends for {sys.platform!r} yet.",
-                file=sys.stderr,
-            )
+        try:
+            self._window_provider, self._app_provider = build_providers(self.config)
+        except ProviderUnavailable as exc:
+            print(f"Warning: {exc}", file=sys.stderr)
             return
 
+        if sys.platform == "darwin":
+            from ..platform.macos.hotkeys import MacHotkeyProvider
+
+            self._hotkey_provider = MacHotkeyProvider()
+        elif sys.platform.startswith("linux"):
+            from ..platform.hyprland import rules
+            from ..platform.hyprland.hotkeys import HyprlandHotkeyProvider
+
+            self._hotkey_provider = HyprlandHotkeyProvider(
+                install_binds=self.config.hyprland.install_binds
+            )
+            rules.apply_rules()
+        else:
+            return
+
+        self._providers_ready = True
         self._palette.set_providers(self._window_provider, self._app_provider)
         # Palette -> backend activation.
         self._palette.activate_window.connect(self._on_activate_window)
@@ -178,18 +288,86 @@ class AltTabberApp(QObject):
 
         # Register the launcher hotkey. Hiding any open switcher overlay
         # when the palette opens avoids two overlays being visible at once.
-        def _show_palette():
-            if self._app_switcher is not None:
-                self._app_switcher.overlay.hide()
-            if self._window_switcher is not None:
-                self._window_switcher.overlay.hide()
+        self._hotkey_provider.register(
+            self.config.hotkeys.launcher, self._show_palette
+        )
+        try:
+            self._hotkey_provider.start()
+        except Exception as exc:  # e.g. a second instance owns the FIFO
+            print(f"alttabber: could not start hotkeys: {exc}", file=sys.stderr)
+            if self._tray is not None:
+                self._tray.show_message("Alt-Tabber", f"Hotkeys unavailable: {exc}")
+        self._ensure_focus_monitor()
+
+    @Slot()
+    def _show_palette(self) -> None:
+        self._hide_switcher_overlays()
+        if self._palette is not None:
             self._palette.show_palette()
 
-        self._hotkey_provider.register(
-            self.config.hotkeys.launcher, _show_palette
-        )
-        self._hotkey_provider.start()
-        self._ensure_focus_monitor()
+    def _hide_switcher_overlays(self) -> None:
+        if self._app_switcher is not None:
+            self._app_switcher.overlay.hide()
+        if self._window_switcher is not None:
+            self._window_switcher.overlay.hide()
+
+    # ---- control socket (Quickshell and CLI clients) ----
+
+    def _handle_control(self, request: dict, respond) -> None:
+        import os
+
+        cmd = request.get("cmd")
+        if cmd == "ping":
+            control = getattr(self, "_control", None)
+            respond(
+                {
+                    "ok": True,
+                    "pid": os.getpid(),
+                    "adopted": bool(getattr(control, "adopted", False)),
+                }
+            )
+            return
+        if cmd == "shutdown":
+            # Reply first, then let the event loop quit cleanly so bind/rule
+            # cleanup and socket unlink run. The next launch can take over.
+            respond({"ok": True})
+            from PySide6.QtCore import QTimer
+
+            QTimer.singleShot(0, self.qt_app.quit)
+            return
+        if cmd != "show":
+            respond({"ok": False, "error": f"unknown command: {cmd!r}"})
+            return
+        if not self._providers_ready or self._palette is None:
+            respond({"ok": False, "error": "window/app providers unavailable"})
+            return
+        if self._control_pending is not None:
+            respond({"ok": False, "error": "busy"})
+            return
+        mode = str(request.get("mode") or "all")
+        if mode not in ("all", "apps", "windows"):
+            respond({"ok": False, "error": f"unknown mode: {mode!r}"})
+            return
+        query = str(request.get("query") or "")
+        self._control_pending = respond
+        self._hide_switcher_overlays()
+        self._palette.show_palette(initial_query=query, mode=mode)
+
+    def _on_palette_selection(self, result) -> None:
+        if self._control_pending is None:
+            return
+        from .engine import record_from_result
+
+        respond = self._control_pending
+        self._control_pending = None
+        respond({"ok": True, "selection": record_from_result(result)})
+
+    def _on_palette_dismissed(self) -> None:
+        if self._control_pending is None:
+            return
+        respond = self._control_pending
+        self._control_pending = None
+        respond({"ok": False, "cancelled": True})
 
     def _overlays_visible(self) -> bool:
         """True while the palette or a switcher overlay is showing.
@@ -286,7 +464,15 @@ class AltTabberApp(QObject):
         old_launch = self.config.hotkeys.launcher
         old_switch = self.config.hotkeys.app_switcher
         old_win = self.config.hotkeys.window_switcher
-        self.config = load_config()
+        try:
+            self.config = load_config()
+        except ConfigError as exc:
+            print(f"alttabber: could not reload config: {exc}", file=sys.stderr)
+            if self._tray is not None:
+                self._tray.show_message(
+                    "Alt-Tabber", f"Config reload failed: {exc}"
+                )
+            return
         if self._hotkey_provider is not None and self._palette is not None:
             if self.config.hotkeys.launcher != old_launch:
                 try:
@@ -294,7 +480,7 @@ class AltTabberApp(QObject):
                 except Exception:
                     pass
                 self._hotkey_provider.register(
-                    self.config.hotkeys.launcher, _show_palette
+                    self.config.hotkeys.launcher, self._show_palette
                 )
             if self.config.hotkeys.app_switcher != old_switch and self._app_switcher is not None:
                 try:
@@ -325,6 +511,17 @@ class AltTabberApp(QObject):
         self._ensure_focus_monitor()
         if self._tray is not None:
             self._tray.show_message("Alt-Tabber", "Configuration reloaded.")
+
+
+def _systemd_activation_pending() -> bool:
+    """True when systemd passed us its listening socket via LISTEN_FDS."""
+    try:
+        return (
+            int(os.environ.get("LISTEN_PID", "0")) == os.getpid()
+            and int(os.environ.get("LISTEN_FDS", "0")) > 0
+        )
+    except ValueError:
+        return False
 
 
 def QSystemTrayIcon_isAvailable() -> bool:

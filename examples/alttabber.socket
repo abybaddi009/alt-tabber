@@ -1,0 +1,13 @@
+# systemd user socket for the Alt-Tabber control API.
+[Unit]
+Description=Alt-Tabber control socket
+PartOf=graphical-session.target
+
+[Socket]
+ListenStream=%t/alttabber.sock
+SocketMode=0600
+FileDescriptorName=alttabber.sock
+RemoveOnStop=true
+
+[Install]
+WantedBy=graphical-session.target

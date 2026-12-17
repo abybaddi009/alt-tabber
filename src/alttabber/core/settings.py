@@ -630,6 +630,30 @@ class SettingsDialog(QDialog):
             "Show a live preview while switching", self._show_previews
         )
 
+        self._glass_surfaces = None
+        if sys.platform == "darwin":
+            self._glass_surfaces = QCheckBox()
+            self._glass_surfaces.setChecked(config.theme.material == "glass")
+            switcher.add_row(
+                "Glass (blurred) overlay surfaces", self._glass_surfaces
+            )
+
+        self._palette_source = None
+        if sys.platform.startswith("linux"):
+            self._palette_source = QComboBox()
+            self._palette_source.addItem(
+                "Automatic (theme files, then Hyprland accent)", "auto"
+            )
+            self._palette_source.addItem(
+                "Hyprland border accent only", "hyprland"
+            )
+            self._palette_source.addItem("Off", "none")
+            index = self._palette_source.findData(config.theme.source)
+            self._palette_source.setCurrentIndex(index if index >= 0 else 0)
+            switcher.add_row(
+                "Match desktop theme palette", self._palette_source
+            )
+
         # Hidden-windows editor: one title substring per line. A window is
         # hidden from the switcher, palette, and overview if its title
         # contains any entry (case-insensitive). Handy for toolkit helper
@@ -794,14 +818,18 @@ class SettingsDialog(QDialog):
 
     @staticmethod
     def _is_launch_at_login() -> bool:
-        if sys.platform != "darwin":
-            return False
         try:
-            from ..platform.macos import launch_at_login
+            if sys.platform == "darwin":
+                from ..platform.macos import launch_at_login
 
-            return launch_at_login.is_launch_at_login()
+                return launch_at_login.is_launch_at_login()
+            if sys.platform.startswith("linux"):
+                from ..platform.hyprland import launch_at_login
+
+                return launch_at_login.is_launch_at_login()
         except Exception:
             return False
+        return False
 
     def _on_save(self) -> None:
         cfg = self._config
@@ -815,6 +843,12 @@ class SettingsDialog(QDialog):
         cfg.switcher.expand_windows = self._expand_windows.isChecked()
         cfg.switcher.show_previews = self._show_previews.isChecked()
         cfg.switcher.theme = self._theme_picker.value()
+        if self._glass_surfaces is not None:
+            cfg.theme.material = (
+                "glass" if self._glass_surfaces.isChecked() else "solid"
+            )
+        if self._palette_source is not None:
+            cfg.theme.source = self._palette_source.currentData() or "auto"
         cfg.screen_preference = self._screen_preference.currentData()
         cfg.ui_size = self._ui_size.value() or "small"
         cfg.excluded_window_titles = [
@@ -837,11 +871,14 @@ class SettingsDialog(QDialog):
 
     @staticmethod
     def _apply_launch_at_login(enabled: bool) -> None:
-        if sys.platform != "darwin":
-            return
         try:
-            from ..platform.macos import launch_at_login
+            if sys.platform == "darwin":
+                from ..platform.macos import launch_at_login
 
-            launch_at_login.set_launch_at_login(enabled)
+                launch_at_login.set_launch_at_login(enabled)
+            elif sys.platform.startswith("linux"):
+                from ..platform.hyprland import launch_at_login
+
+                launch_at_login.set_launch_at_login(enabled)
         except Exception:
             pass

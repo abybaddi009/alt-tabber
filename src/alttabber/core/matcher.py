@@ -20,6 +20,7 @@ class Result:
     window_id: int | None = None
     bundle_id: str | None = None
     bundle_path: str | None = None
+    app_name: str | None = None
 
 
 def _app_text(a: AppInfo) -> str:
@@ -34,7 +35,7 @@ def _app_text(a: AppInfo) -> str:
 _SUBSTRING_FLOOR = 90.0
 
 
-def _score(q: str, fields: list[str]) -> float:
+def score_text(q: str, fields: list[str]) -> float:
     """Best relevance of ``q`` across ``fields`` (already lower-cased).
 
     Each field is scored on its own as well as combined, so a long window
@@ -68,7 +69,7 @@ def match(
         fields = [w.app_name.lower()]
         if w.window_title and w.window_title != w.app_name:
             fields.append(w.window_title.lower())
-        score = _score(q, fields) if q else 0.0
+        score = score_text(q, fields) if q else 0.0
         if q and score < 30:
             continue
         win_results.append(
@@ -80,6 +81,7 @@ def match(
                 is_window=True,
                 window_id=w.window_id,
                 bundle_id=w.bundle_id,
+                app_name=w.app_name,
             )
         )
 
@@ -87,7 +89,7 @@ def match(
         # Exclude apps that already have an open window.
         if a.bundle_id and a.bundle_id in open_bundle_ids:
             continue
-        score = _score(q, [_app_text(a).lower()]) if q else 0.0
+        score = score_text(q, [_app_text(a).lower()]) if q else 0.0
         if q and score < 30:
             continue
         app_results.append(
@@ -99,6 +101,7 @@ def match(
                 is_window=False,
                 bundle_id=a.bundle_id,
                 bundle_path=a.bundle_path,
+                app_name=a.name,
             )
         )
 

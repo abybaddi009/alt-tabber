@@ -1,0 +1,27 @@
+# systemd user service for the resident Alt-Tabber daemon.
+# Install both units:
+#   mkdir -p ~/.config/systemd/user
+#   cp examples/alttabber.service examples/alttabber.socket ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now alttabber.socket alttabber.service
+#
+# The matching .socket unit owns $XDG_RUNTIME_DIR/alttabber.sock and lets
+# systemd socket-activate the daemon on the first CLI/Quickshell request.
+# Restart=on-failure brings the daemon back after a crash and re-registers
+# owned Hyprland binds/rules idempotently.
+[Unit]
+Description=Alt-Tabber window switcher and launcher
+PartOf=graphical-session.target
+Requires=alttabber.socket
+After=graphical-session.target alttabber.socket
+
+[Service]
+Type=simple
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin
+ExecStart=/usr/bin/env alt-tabber --daemon
+Restart=on-failure
+RestartSec=1
+TimeoutStopSec=5
+
+[Install]
+WantedBy=graphical-session.target

@@ -1,0 +1,221 @@
+.TH ALT-TABBER 1 "2026-12-17" "alttabber 0.1.0" "User Commands"
+.SH NAME
+alt-tabber \- window switcher and launcher for macOS and Hyprland
+.SH SYNOPSIS
+.B alt-tabber
+.RI [ options ]
+.br
+.B alt-tabber \-\-dmenu
+.RI [ options ]
+.br
+.B alt-tabber \-\-show
+.RI { all | apps | windows }
+.RI [ options ]
+.br
+.B alt-tabber \-\-list
+.RI { apps | windows | modes }
+.RI [ options ]
+.br
+.B alt-tabber \-\-mode
+.I MODE
+.RI [ options ]
+.br
+.B alt-tabber \-\-ipc
+.I EVENT
+.SH DESCRIPTION
+.B alt-tabber
+runs as a resident Qt application on macOS and Hyprland: tray icon, global
+hotkeys, hold-modifier switchers, window previews, and a fuzzy launcher.
+Without a command it starts the resident daemon.
+.PP
+The same engine is available as a one-shot, scriptable CLI. One-shot commands
+do not create the tray, desktop entry, FIFO, or compositor keybinds. Results go
+to stdout; diagnostics go to stderr.
+.PP
+Exit status is 0 when a selection succeeds, 1 when the user cancels (or stdin
+has no candidates), and 2 for usage or runtime errors.
+.SH OPTIONS
+.TP
+.B \-\-dmenu
+Read newline-separated candidates from stdin, show a picker, and print the
+selected line(s). Shift+Enter marks an item in multi-select mode; Enter accepts.
+.TP
+.BI \-\-show " MODE"
+Show the palette overlay once for
+.IR MODE
+.RB ( all ", " apps ", " windows ).
+When a resident daemon owns
+.IR $XDG_RUNTIME_DIR/alttabber.sock ,
+the request is forwarded to it unless
+.B \-\-no-daemon
+or
+.B \-\-config
+is given.
+.TP
+.BI \-\-list " MODE"
+Print candidates headlessly without importing Qt. Supports
+.BR apps ", " windows ,
+and configured external mode names
+.RB ( modes ).
+.TP
+.BI \-\-mode " MODE"
+Run an external script mode: either a configured
+.RI [ modes.NAME ]
+entry or a command string. See SCRIPT MODES below.
+.TP
+.B \-\-daemon
+Explicit spelling of the default resident daemon.
+.TP
+.BI \-\-query " TEXT"
+Initial filter query for
+.BR \-\-show ", " \-\-dmenu ", or " \-\-mode .
+.TP
+.BI \-\-format " text|jsonl"
+Output format. JSONL emits one machine-readable JSON object per line.
+.TP
+.B \-\-multi-select
+Allow selecting multiple entries (Shift+Enter marks, Enter accepts).
+.TP
+.BI \-\-sep " SEP"
+Input/output separator for
+.B \-\-dmenu
+and multi-select
+.BR \-\-mode .
+Accepts literal separators or
+.BR \e n ", " \e t ", " \e r ", " \e 0 .
+.TP
+.BI \-\-config " PATH"
+Use an alternate configuration file instead of
+.IR ~/.config/alttabber/config.toml .
+.TP
+.B \-\-no-daemon
+Never forward
+.B \-\-show
+to a resident daemon.
+.TP
+.B \-\-version
+Print the version and exit.
+.SH CONFIGURATION
+Configuration is TOML at
+.I ~/.config/alttabber/config.toml
+(versioned with
+.BR schema_version = 1 ).
+Unknown newer schema versions are refused with exit status 2.
+Sections include
+.BR [hotkeys] ", " [palette] ", " [switcher] ", " [theme] ", " [hyprland] ,
+top-level
+.BR show_tray ", " monitor_focus ", " screen_preference ", " ui_size ,
+and
+.BR excluded_window_titles .
+.TP
+.B show_tray
+Set false when Quickshell owns the system tray.
+.TP
+.B [hyprland] install_binds
+Set false when Quickshell declares the keybinds itself; Alt-Tabber still
+serves the FIFO/`--ipc` event path.
+.TP
+.B [theme] palette_file
+TOML or JSON palette imported into the palette, switcher, dmenu picker, and
+mode picker. Accepts direct keys (background, panel, field_bg, field_border,
+hover, separator, text, muted, accent, accent_text), matugen aliases, and
+pywal/wallust JSON. An explicit file wins over automatic matching.
+.TP
+.B [theme] material
+.B solid
+(default) or
+.BR glass .
+Glass uses native
+.B NSVisualEffectView
+vibrancy on macOS behind a translucent palette tint; it falls back to solid on
+other platforms, when vibrancy is unavailable, or when macOS Reduce
+Transparency is enabled.
+.TP
+.B [theme] source
+Automatic palette matching when no explicit palette file is set:
+.B auto
+(default; newest valid Quickshell/matugen/wallust/pywal file, then Hyprland's
+active border accent),
+.B hyprland
+(active border accent only), or
+.B none
+(disabled).
+.TP
+.B [theme] palette_candidates
+Array of extra palette file paths or globs searched before the built-in
+automatic candidates. Supports
+.B ~
+expansion.
+.TP
+.RI [modes. NAME ]
+.BI command " = " \(dq...\(dq
+or a string command for an external script mode.
+.SH SCRIPT MODES
+An external mode is an executable speaking NDJSON over stdio. The launcher
+starts it and sends
+.BR {"type":"init","protocol":1,"query":...,"multi_select":...} .
+The mode replies with
+.BR {"type":"items","items":[{"id":...,"label":...,"detail":...,"icon":...}],"filter":"local"|"mode"} .
+With
+.B filter local
+the launcher filters locally. With
+.B filter mode
+the mode owns filtering and receives
+.BR {"type":"query","query":...,"seq":N}
+on every search edit.
+.PP
+If the mode stays alive, selecting items sends
+.BR {"type":"activate","action":"default","id":...,"selected":[...]} ,
+and the mode replies with
+.BR {"type":"result","ok":true}
+or an error. If the mode exits after printing items, it is treated as a
+list-only provider and the selected JSON record is printed without an activate
+step. Cancel sends
+.BR {"type":"cancel"} .
+Write protocol to stdout and diagnostics to stderr. See
+.I examples/modes/hello.py
+and
+.IR HYPRLAND.md .
+.SH IPC AND CONTROL SOCKET
+The resident daemon owns
+.IR $XDG_RUNTIME_DIR/alttabber.sock .
+One JSON request line per connection returns one JSON response line. Supported
+commands are
+.BR ping ", " show
+.RB ( mode ", " query )
+and
+.BR shutdown .
+A resident instance supports systemd socket activation through
+.I LISTEN_FDS
+(see
+.IR examples/alttabber.socket ).
+.TP
+.B alt-tabber \-\-ipc EVENT
+Write one event to the resident FIFO. Discrete events include
+.BR next ", " prev ", " commit ", " cancel ", " launcher ,
+and switcher events such as
+.BR S:Alt+Tab ", " P:Alt+Tab ", " L:Super+A .
+.SH FILES
+.TP
+.I ~/.config/alttabber/config.toml
+User configuration.
+.TP
+.I $XDG_RUNTIME_DIR/alttabber.sock
+Request/response control socket.
+.TP
+.I $XDG_RUNTIME_DIR/alttabber.fifo
+Hotkey event FIFO.
+.TP
+.I ~/.local/share/alttabber/mru.json
+Persisted app MRU.
+.SH ENVIRONMENT
+.TP
+.B QT_QPA_PLATFORM=offscreen
+Run Qt UI paths headlessly for tests and benchmarks.
+.TP
+.B ALTTABBER_DEBUG_HYPRLAND=1
+Print Hyprland provider/keybind diagnostics to stderr.
+.SH SEE ALSO
+.IR hyprctl (1),
+.I HYPRLAND.md
+in the source tree.

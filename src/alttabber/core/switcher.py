@@ -31,7 +31,14 @@ from .mru import MRUTracker, WindowMRUTracker
 from .paths import close_icon_path
 from .previews import PreviewLoader
 from .screens import target_screen
-from .theme import ui_scale
+from .theme import (
+    OverlayPalette,
+    Tokens,
+    glass_enabled_for,
+    glass_overlay_palette,
+    overlay_palette_from_config,
+    ui_scale,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -122,7 +129,42 @@ def _close_icon(size: int) -> QIcon | None:
     return icon
 
 
-def _with_count_badge(pix: QPixmap, count: int, scale: float = 1.0) -> QPixmap:
+def _parse_qcolor(value: str, fallback: QColor) -> QColor:
+    """Parse the CSS colors used in theme files (hex or rgba()) for painting."""
+    color = QColor(value)
+    if color.isValid():
+        return color
+    if value.startswith("rgba(") and value.endswith(")"):
+        parts = [p.strip() for p in value[5:-1].split(",")]
+        if len(parts) == 4:
+            try:
+                r, g, b = (int(float(p)) for p in parts[:3])
+                alpha = parts[3]
+                a = round(float(alpha[:-1]) * 2.55) if alpha.endswith("%") else int(float(alpha))
+                return QColor(r, g, b, max(0, min(255, a)))
+            except ValueError:
+                pass
+    return fallback
+
+
+def _palette_accent(overlay: OverlayPalette) -> str:
+    if overlay.accent:
+        return overlay.accent
+    return Tokens().accent
+
+
+def _palette_accent_text(overlay: OverlayPalette) -> str:
+    if overlay.accent_text:
+        return overlay.accent_text
+    return Tokens().accent_text
+
+
+def _with_count_badge(
+    pix: QPixmap,
+    count: int,
+    scale: float = 1.0,
+    overlay: OverlayPalette | None = None,
+) -> QPixmap:
     """Return a copy of ``pix`` with a window-count badge in the top-right."""
     if pix.isNull():
         return pix
@@ -135,12 +177,22 @@ def _with_count_badge(pix: QPixmap, count: int, scale: float = 1.0) -> QPixmap:
     h = max(14, round(18 * scale))
     w = max(h, fm.horizontalAdvance(text) + round(10 * scale))
     rect = QRect(out.width() - w - 3, 3, w, h)
+    accent = _palette_accent(overlay) if overlay is not None else ""
+    badge_bg = (
+        _parse_qcolor(accent, QColor(59, 130, 246))
+        if accent
+        else QColor(59, 130, 246)
+    )
+    accent_text = (
+        _palette_accent_text(overlay) if overlay is not None else "#ffffff"
+    )
+    badge_fg = _parse_qcolor(accent_text, QColor("#ffffff"))
     p = QPainter(out)
     p.setRenderHint(QPainter.Antialiasing)
     p.setPen(Qt.NoPen)
-    p.setBrush(QColor(59, 130, 246, 235))
+    p.setBrush(badge_bg)
     p.drawRoundedRect(rect, h / 2, h / 2)
-    p.setPen(QColor("#ffffff"))
+    p.setPen(badge_fg)
     p.setFont(font)
     p.drawText(rect, Qt.AlignCenter, text)
     p.end()
@@ -179,9 +231,11 @@ class _ItemWidget(QFrame):
         preview_size: tuple[int, int] = (176, 110),
         scale: float = 1.0,
         closable: bool = False,
+        overlay: OverlayPalette | None = None,
     ) -> None:
         super().__init__()
         self._selected = False
+        self._overlay = overlay or OverlayPalette()
         self.setObjectName("switcherItem")
         has_preview = preview is not None and not preview.isNull()
 
@@ -200,13 +254,13 @@ class _ItemWidget(QFrame):
                 *preview_size, Qt.KeepAspectRatio, Qt.SmoothTransformation
             )
             if badge_count:
-                pix = _with_count_badge(pix, badge_count, scale)
+                pix = _with_count_badge(pix, badge_count, scale, self._overlay)
             image_lbl.setPixmap(pix)
         else:
             pix = _cached_scaled_icon(icon_path, app_icon_px)
             if not pix.isNull():
                 if badge_count:
-                    pix = _with_count_badge(pix, badge_count, scale)
+                    pix = _with_count_badge(pix, badge_count, scale, self._overlay)
                 image_lbl.setPixmap(pix)
             else:
                 image_lbl.setFixedSize(app_icon_px, app_icon_px)
@@ -314,6 +368,10 @@ class _ItemWidget(QFrame):
         self._selected = on
         self._update_style()
 
+    def set_overlay_palette(self, overlay: OverlayPalette) -> None:
+        self._overlay = overlay
+        self._update_style()
+
     def resizeEvent(self, event) -> None:  # noqa: N802 - Qt override
         super().resizeEvent(event)
         self._position_close_button()
@@ -328,15 +386,16 @@ class _ItemWidget(QFrame):
         super().enterEvent(event)
 
     def _update_style(self) -> None:
+        ov = self._overlay
         if self._selected:
             self.setStyleSheet(
-                "_ItemWidget{background:#3b82f6;border-radius:8px;}"
-                "QLabel{color:#ffffff;}"
+                f"_ItemWidget{{background:{_palette_accent(ov)};border-radius:8px;}}"
+                f"QLabel{{color:{_palette_accent_text(ov)};}}"
             )
         else:
             self.setStyleSheet(
-                "_ItemWidget{background:rgba(255,255,255,16);border-radius:8px;}"
-                "QLabel{color:#e5e7eb;}"
+                f"_ItemWidget{{background:{ov.hover};border-radius:8px;}}"
+                f"QLabel{{color:{ov.text};}}"
             )
 
 
@@ -379,6 +438,10 @@ class _FlowContainer(QFrame):
 
     def clear(self) -> None:
         self.set_tiles([])
+
+    def set_overlay_palette(self, overlay: OverlayPalette) -> None:
+        for tile in self._tiles:
+            tile.set_overlay_palette(overlay)
 
     def tile(self, index: int) -> _ItemWidget | None:
         if 0 <= index < len(self._tiles):
@@ -479,23 +542,25 @@ class SwitcherOverlay(QWidget):
             | Qt.WindowStaysOnTopHint
             | Qt.Tool
         )
-        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        # A Wayland toplevel needs keyboard focus for Escape/Enter/tile keys
+        # (and Hyprland's window rules match this title); macOS keeps the
+        # non-activating tool-window behavior instead.
+        self.setWindowTitle("Alt-Tabber Switcher")
+        self.setAttribute(Qt.WA_ShowWithoutActivating, sys.platform == "darwin")
         self.setAttribute(Qt.WA_DeleteOnClose, False)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
 
+        self._overlay_palette = OverlayPalette()
+        self._solid_overlay_palette = self._overlay_palette
+        self._glass_enabled = False
         self._preview_label = QLabel()
         self._preview_label.setFixedSize(480, 270)
         self._preview_label.setAlignment(Qt.AlignCenter)
-        self._preview_label.setStyleSheet(
-            "background:rgba(24,24,27,235);border-radius:10px;color:#9ca3af;"
-        )
         self._preview_label.hide()
 
         self._container = _FlowContainer()
         self._container.setObjectName("switcherBox")
-        self._container.setStyleSheet(
-            "#switcherBox{background:rgba(24,24,27,235);border-radius:14px;}"
-        )
+        self._apply_overlay_palette()
         self._container.set_margins(12, 12, 12, 12)
         self._container.set_spacing(8, 8)
 
@@ -508,6 +573,26 @@ class SwitcherOverlay(QWidget):
         self.hide()
 
     # ---- population ----
+
+    def _apply_overlay_palette(self) -> None:
+        ov = self._overlay_palette
+        self._preview_label.setStyleSheet(
+            f"background:{ov.panel};border-radius:10px;color:{ov.muted};"
+        )
+        self._container.setStyleSheet(
+            f"#switcherBox{{background:{ov.panel};border-radius:14px;}}"
+        )
+
+    def set_overlay_palette(
+        self, overlay: OverlayPalette, *, solid: OverlayPalette | None = None
+    ) -> None:
+        self._overlay_palette = overlay
+        self._solid_overlay_palette = solid if solid is not None else overlay
+        self._apply_overlay_palette()
+        self._container.set_overlay_palette(overlay)
+
+    def set_glass_enabled(self, enabled: bool) -> None:
+        self._glass_enabled = bool(enabled)
 
     def set_theme(self, theme: str) -> None:
         self._theme = theme
@@ -583,6 +668,7 @@ class SwitcherOverlay(QWidget):
                     badge_count=e.window_count or None,
                     preview_size=scaled_preview_size,
                     scale=self._scale,
+                    overlay=self._overlay_palette,
                 )
             else:
                 tile = _ItemWidget(
@@ -592,6 +678,7 @@ class SwitcherOverlay(QWidget):
                     preview_size=scaled_preview_size,
                     scale=self._scale,
                     closable=True,
+                    overlay=self._overlay_palette,
                 )
             index = len(tiles)
             tile.clicked.connect(lambda _=False, i=index: self._on_tile_clicked(i))
@@ -803,6 +890,23 @@ class SwitcherOverlay(QWidget):
         self._disarm_hover()
         self.show()
         self.raise_()
+        if sys.platform != "darwin":
+            # The compositor ignores move(), but an xdg-activation request
+            # gives the overlay focus for Escape/tile keys and keeps it above
+            # tiled windows.
+            self.activateWindow()
+            if sys.platform.startswith("linux"):
+                # Activation can race the first map; dispatch focus so
+                # Escape and the next chord lands on the overlay.
+                from ..platform.hyprland.overlay import ensure_focused
+
+                QTimer.singleShot(
+                    10,
+                    lambda: ensure_focused(self.windowTitle())
+                    if self.isVisible()
+                    else False,
+                )
+        self._apply_glass_surface()
         # After show(): Qt has (re)set the window level from the window
         # flags, so re-assert the above-fullscreen level now, or the overlay
         # stays below the fullscreen app's Space and never appears over it.
@@ -815,6 +919,16 @@ class SwitcherOverlay(QWidget):
             # activated on commit then lands *behind* it.
             self.activateWindow()
             raise_to_overlay_level(self)
+
+    def _apply_glass_surface(self) -> None:
+        if sys.platform != "darwin":
+            return
+        from ..platform.macos.glass import apply_glass
+
+        active = apply_glass(self, enabled=self._glass_enabled, radius=14.0)
+        if self._glass_enabled and not active:
+            self._glass_enabled = False
+            self.set_overlay_palette(self._solid_overlay_palette)
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key_Escape:
@@ -983,6 +1097,13 @@ class SwitcherController(QObject):
         # Re-apply the UI size scale on every trigger so a live Settings
         # save (no app restart) takes effect on the next Alt+Tab.
         if self.config is not None:
+            base_overlay = overlay_palette_from_config(self.config)
+            use_glass = glass_enabled_for(self.config)
+            self.overlay.set_overlay_palette(
+                glass_overlay_palette(base_overlay) if use_glass else base_overlay,
+                solid=base_overlay,
+            )
+            self.overlay.set_glass_enabled(use_glass)
             self.overlay.set_size_scale(ui_scale(self.config.ui_size))
         self.overlay.set_theme(theme)
         self.overlay.set_screen_preference(
@@ -1035,6 +1156,12 @@ class SwitcherController(QObject):
         self._update_preview()
 
     def on_commit(self) -> None:
+        if not self.overlay.isVisible():
+            # Escape (or a tile click) already dismissed the overlay without
+            # going through the hotkey path; a later modifier release must
+            # not activate the stale selection.
+            self._stop_previews()
+            return
         entry = self.overlay.current_entry()
         if isinstance(entry, _AppEntry):
             self._mru.touch(entry.bundle_id or entry.key)

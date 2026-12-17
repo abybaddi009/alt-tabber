@@ -84,7 +84,8 @@ Status: ☐ todo · ◐ in progress · ☑ done
 - ☐ Packaging (`briefcase` or `pyinstaller`) — only if it outgrows `uv run`
 
 ### Later — other platforms
-- ☐ Linux Wayland: Hyprland + Sway IPC adapters first; KDE via KWin DBus; GNOME (shell extension) deferred
+- ☑ Linux Wayland: Hyprland 0.57+ (`platform/hyprland/`) — Lua keybinds registered via `hyprctl`, window/app providers on `hyprctl` JSON and XDG `.desktop` entries, `grim -T` per-window previews, FIFO event channel; dynamic window rules for overlay placement
+- ☐ Sway IPC adapter; KDE via KWin DBus; GNOME (shell extension) deferred
 - ☐ Linux X11: `python-xlib` + `ewmh`
 - ☐ Windows: `pywin32` (EnumWindows, SetForegroundWindow, low-level keyboard hook)
 

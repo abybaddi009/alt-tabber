@@ -1,4 +1,5 @@
 # Example Alt-Tabber config. Copy to ~/.config/alttabber/config.toml to override defaults.
+schema_version = 1
 
 [hotkeys]
 launcher = "Super+A"
@@ -8,3 +9,32 @@ window_switcher = "Alt+`"
 [palette]
 max_results = 12
 windows_first = true
+
+# Hide the tray icon when Quickshell already provides a system tray.
+# show_tray = false
+
+[theme]
+# Optional TOML/JSON overlay palette, e.g. matched to the desktop shell.
+# Explicit file always wins; see examples/quickshell-palette.toml.
+# Supports ~ expansion and pywal/wallust JSON.
+palette_file = ""
+# "solid" (default) or "glass" (macOS native NSVisualEffectView vibrancy
+# behind a translucent tint; falls back to solid elsewhere/Reduce Transparency).
+material = "solid"
+# Automatic Hyprland/desktop palette matching:
+# "auto" = newest valid shell/wallpaper palette (Quickshell, matugen, wallust,
+# pywal), then Hyprland active border accent; "hyprland" = accent only;
+# "none" = off (palette_file still applies). Ignored on non-Hyprland systems.
+source = "auto"
+# Extra palette file paths or globs to search before built-in candidates.
+palette_candidates = []
+
+[hyprland]
+# Set false when Quickshell declares the keybinds itself; Alt-Tabber still
+# serves the event FIFO / --ipc and its window rules.
+install_binds = true
+
+# External script modes speak NDJSON over stdio. See examples/modes/hello.py
+# and HYPRLAND.md for the protocol.
+# [modes.hello]
+# command = ["python3", "/absolute/path/to/examples/modes/hello.py"]

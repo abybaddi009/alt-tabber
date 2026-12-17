@@ -1,0 +1,19 @@
+# Overlay palette matched to a Quickshell theme (Core/Theme.qml):
+# night/deep/slate/steel/parchment/teal. Point [theme] palette_file at a copy
+# of this file, or regenerate it from the shell's theme source.
+#
+# Accepted keys (TOML or JSON; top-level or under [overlay]/"overlay"):
+# background, panel, field_bg, field_border, hover, separator, text, muted,
+# accent, accent_text. Matugen names (surface, on_surface, primary, ...) also
+# work. Colors are Qt stylesheet strings.
+
+background = "rgba(16, 28, 35, 242)"   # deep
+panel = "rgba(26, 38, 48, 235)"        # slate
+field_bg = "rgba(16, 28, 35, 230)"     # deep
+field_border = "rgba(47, 63, 74, 255)" # steelShadow
+hover = "rgba(47, 63, 74, 160)"        # steelShadow
+separator = "rgba(47, 63, 74, 160)"    # steelShadow
+text = "#e6dccb"                       # parchment
+muted = "#8b99a5"                      # steel
+accent = "#6fd0b8"                     # teal
+accent_text = "#070b0f"                # night

@@ -20,6 +20,14 @@ def config_file() -> Path:
     return config_dir() / "config.toml"
 
 
+def control_socket_path() -> Path:
+    """Unix socket for request/response control (Quickshell, CLI clients)."""
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime:
+        return Path(runtime) / "alttabber.sock"
+    return Path("/tmp") / f"alttabber-{os.getuid()}.sock"
+
+
 def data_dir() -> Path:
     """Directory for runtime data (cache, state)."""
     env = os.environ.get("XDG_DATA_HOME")
