@@ -121,6 +121,44 @@ def test_default_theme_cycle_does_not_block_on_capture(qapp):
     assert time.monotonic() - t0 < 0.05, "Tab press blocked on preview capture"
 
     selected = ctl.overlay.current_entry().window_id
-    assert _pump_until(qapp, lambda: selected in ctl._selection_previews)
-    assert ctl._selection_previews[selected] is not None
+    assert _pump_until(qapp, lambda: ctl._preview_cache.get(selected) is not None)
     ctl.on_cancel()
+
+
+def test_window_previews_rebuild_grows_and_stays_centered(qapp):
+    from PySide6.QtGui import QPixmap
+
+    from alttabber.core.switcher import SwitcherOverlay, _WindowEntry
+
+    overlay = SwitcherOverlay()
+    try:
+        overlay.set_theme("window_previews")
+        overlay.set_windows(
+            [
+                _WindowEntry(
+                    window_id=i,
+                    title=f"Window {i}",
+                    app_name="App",
+                    icon_path=None,
+                    bundle_id="com.app",
+                )
+                for i in range(1, 5)
+            ]
+        )
+        overlay.show_overlay()
+        qapp.processEvents()
+        before = overlay.geometry()
+        pix = QPixmap(320, 180)
+        pix.fill(QColor("steelblue"))
+        overlay.update_tile_previews({i: pix for i in range(1, 5)})
+        qapp.processEvents()
+        after = overlay.geometry()
+        assert after.width() > before.width()
+        assert after.height() > before.height()
+        assert overlay._container.geometry().right() <= overlay.width()
+        assert overlay._container.geometry().bottom() <= overlay.height()
+        assert abs(after.center().x() - before.center().x()) <= 1
+        assert abs(after.center().y() - before.center().y()) <= 1
+    finally:
+        overlay.hide()
+        overlay.deleteLater()

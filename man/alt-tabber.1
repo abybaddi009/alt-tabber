@@ -123,13 +123,23 @@ pywal/wallust JSON. An explicit file wins over automatic matching.
 .TP
 .B [theme] material
 .B solid
-(default) or
+(non-macOS default) or
 .BR glass .
-Glass uses native
+Glass (the macOS default) uses native
+.B NSGlassEffectView
+Liquid Glass on macOS 26+ or
 .B NSVisualEffectView
-vibrancy on macOS behind a translucent palette tint; it falls back to solid on
-other platforms, when vibrancy is unavailable, or when macOS Reduce
+vibrancy on older macOS behind a Light/Dark-adaptive translucent palette tint;
+it falls back to solid on other platforms, when glass is unavailable, or when macOS Reduce
 Transparency is enabled.
+.TP
+.B [theme] appearance
+.B system
+(default; follows macOS Light/Dark, dark overlays elsewhere),
+.B light
+or
+.BR dark .
+Palette files keep their own colors.
 .TP
 .B [theme] source
 Automatic palette matching when no explicit palette file is set:

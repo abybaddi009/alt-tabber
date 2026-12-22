@@ -30,6 +30,30 @@ _PREVIEW_TIMEOUT_S = 2.0
 _PREVIEW_ATTEMPTS = 3
 _PREVIEW_LOCK = threading.Lock()
 _grim_missing_toplevel_warned = False
+_LOCK_STATE: dict = {"checked_at": 0.0, "locked": False}
+
+
+def _screen_locked() -> bool:
+    """Best-effort screen-lock probe via loginctl, cached for one second."""
+    now = time.monotonic()
+    if now - _LOCK_STATE["checked_at"] < 1.0:
+        return bool(_LOCK_STATE["locked"])
+    locked = False
+    try:
+        session = os.environ.get("XDG_SESSION_ID") or "self"
+        proc = subprocess.run(
+            ["loginctl", "show-session", session, "-p", "LockedHint", "--value"],
+            capture_output=True,
+            text=True,
+            timeout=0.25,
+        )
+        if proc.returncode == 0:
+            locked = proc.stdout.strip().lower() in ("yes", "true", "1")
+    except Exception:
+        locked = False
+    _LOCK_STATE["checked_at"] = now
+    _LOCK_STATE["locked"] = locked
+    return locked
 
 
 class HyprlandWindowProvider(WindowProvider):
@@ -238,6 +262,10 @@ class HyprlandWindowProvider(WindowProvider):
         return dispatch_close(f"address:{address}")
 
     # ---- previews ----
+
+    def previews_permitted(self) -> bool:
+        """Do not capture while the session screen is locked."""
+        return not _screen_locked()
 
     def capture_preview(self, window_id: int) -> bytes | None:
         """Capture this window's own surface and encode a thumbnail PNG.

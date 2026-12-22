@@ -11,9 +11,12 @@ wallust palette), either explicitly via ``[theme] palette_file`` or through
 automatic discovery. When no complete palette file exists under Hyprland, the
 active border color is used as the accent on top of the built-in dark surface.
 
-On macOS, ``[theme] material = "glass"`` switches overlays to a translucent
-tint over a native ``NSVisualEffectView``; :func:`glass_overlay_palette`
-computes the lower-alpha tint from the resolved palette.
+On macOS, overlays default to the native glass material (``[theme]
+material = "glass"``): a translucent tint over AppKit's ``NSGlassEffectView``
+(Liquid Glass, macOS 26+) or ``NSVisualEffectView`` fallback. The default
+palette follows the system Light/Dark appearance, and
+:func:`glass_overlay_palette` computes the lower-alpha tint from the resolved
+palette.
 
 The defaults below keep the original fixed dark "vibrant" surface.
 """
@@ -25,12 +28,18 @@ import json
 import os
 import re
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Iterable
 
-from PySide6.QtGui import QPalette
-from PySide6.QtWidgets import QApplication
+from PySide6.QtGui import QPainter, QPalette
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QApplication, QStyle, QStyleOption
+
+
+# Shared overlay geometry: one outer sheet, with selections nested inside it.
+OVERLAY_RADIUS = 22
+SELECTION_RADIUS = 10
 
 
 class Tokens:
@@ -76,6 +85,20 @@ class OverlayPalette:
     muted: str = "#9ca3af"
     accent: str | None = None
     accent_text: str | None = None
+
+
+# Default light-appearance surface used on macOS when the system is in Light
+# mode. Dark mode keeps ``OverlayPalette()`` (the built-in dark surface).
+LIGHT_OVERLAY_PALETTE = OverlayPalette(
+    background="rgba(246,246,248,242)",
+    panel="rgba(255,255,255,235)",
+    field_bg="#ffffff",
+    field_border="rgba(0,0,0,15%)",
+    hover="rgba(0,0,0,7%)",
+    separator="rgba(0,0,0,9%)",
+    text="#1d1d1f",
+    muted="#6e6e73",
+)
 
 
 # Accepted palette-file keys, including common Material/matugen names (both
@@ -268,6 +291,83 @@ def _contrast_text(spec: str | None, fallback: str = "#ffffff") -> str:
     return "#000000" if luminance > 0.55 else "#ffffff"
 
 
+def _spec_is_light(spec: str | None) -> bool:
+    """Whether a color spec is light enough to need dark foreground chrome."""
+    parsed = _parse_color_spec(spec or "")
+    if parsed is None:
+        return False
+    r, g, b, _a = parsed
+    return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0 > 0.55
+
+
+def _spec_is_dark(spec: str | None) -> bool:
+    """Whether a color spec parsed successfully and is dark (low luminance)."""
+    parsed = _parse_color_spec(spec or "")
+    if parsed is None:
+        return False
+    r, g, b, _a = parsed
+    return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0 <= 0.55
+
+
+def _system_prefers_light() -> bool:
+    """True when macOS (or Qt) is in a light appearance."""
+    app = QApplication.instance()
+    if app is not None:
+        try:
+            scheme = app.styleHints().colorScheme()
+        except Exception:
+            scheme = None
+        if scheme == Qt.ColorScheme.Light:
+            return True
+        if scheme == Qt.ColorScheme.Dark:
+            return False
+    if sys.platform == "darwin":
+        try:
+            import AppKit  # type: ignore
+
+            ns_app = AppKit.NSApp
+            if ns_app is not None:
+                name = str(ns_app.effectiveAppearance().name())
+                if "Dark" in name:
+                    return False
+                if "Aqua" in name or "Light" in name:
+                    return True
+        except Exception:
+            pass
+    return False
+
+
+def apply_app_appearance(config) -> None:
+    """Force Light/Dark app-wide per ``[theme] appearance``, or follow the system.
+
+    On macOS Qt sets the application's native appearance too, so glass and the
+    Settings window match the overlay colors.
+    """
+    app = QApplication.instance()
+    if app is None:
+        return
+    scheme = {
+        "light": Qt.ColorScheme.Light,
+        "dark": Qt.ColorScheme.Dark,
+    }.get(config.theme.appearance, Qt.ColorScheme.Unknown)
+    app.styleHints().setColorScheme(scheme)
+
+
+def default_overlay_palette(appearance: str = "system") -> OverlayPalette:
+    """Built-in default palette for ``appearance``.
+
+    "system" follows macOS Light/Dark; other platforms keep the historical
+    dark overlay surface.
+    """
+    if appearance == "light" or (
+        appearance != "dark"
+        and sys.platform == "darwin"
+        and _system_prefers_light()
+    ):
+        return LIGHT_OVERLAY_PALETTE
+    return OverlayPalette()
+
+
 def parse_hyprland_accent(value: str) -> str | None:
     """Extract an opaque ``#rrggbb`` accent from a Hyprland gradient string.
 
@@ -288,11 +388,15 @@ def parse_hyprland_accent(value: str) -> str | None:
     return None
 
 
-def hyprland_accent_palette(accent: str | None) -> OverlayPalette:
-    """Built-in dark surface with the Hyprland active border as accent."""
+def hyprland_accent_palette(
+    accent: str | None, base: OverlayPalette | None = None
+) -> OverlayPalette:
+    """``base`` (default: the dark surface) with the Hyprland border accent."""
+    base = base or OverlayPalette()
     if not accent:
-        return OverlayPalette()
-    return OverlayPalette(
+        return base
+    return replace(
+        base,
         accent=accent,
         accent_text=_contrast_text(accent, fallback="#ffffff"),
     )
@@ -487,6 +591,7 @@ def resolve_overlay_palette(config) -> PaletteResolution:
     4. ``source = "none"`` or no match: built-in defaults.
     """
     theme_cfg = getattr(config, "theme", None)
+    appearance = getattr(theme_cfg, "appearance", "system")
     palette_file = getattr(theme_cfg, "palette_file", "") or ""
     if palette_file:
         try:
@@ -498,13 +603,13 @@ def resolve_overlay_palette(config) -> PaletteResolution:
                 f"alttabber: could not load theme palette {palette_file!r}: {exc}",
                 file=sys.stderr,
             )
-            return PaletteResolution(OverlayPalette(), "default")
+            return PaletteResolution(default_overlay_palette(appearance), "default")
 
     source = str(getattr(theme_cfg, "source", "auto") or "auto").lower()
     if source not in ("auto", "hyprland", "none"):
         source = "auto"
     if source == "none":
-        return PaletteResolution(OverlayPalette(), "default")
+        return PaletteResolution(default_overlay_palette(appearance), "default")
 
     if source == "auto":
         custom = getattr(theme_cfg, "palette_candidates", None) or []
@@ -522,8 +627,11 @@ def resolve_overlay_palette(config) -> PaletteResolution:
 
     accent = _hyprland_accent()
     if accent:
-        return PaletteResolution(hyprland_accent_palette(accent), "hyprland")
-    return PaletteResolution(OverlayPalette(), "default")
+        return PaletteResolution(
+            hyprland_accent_palette(accent, default_overlay_palette(appearance)),
+            "hyprland",
+        )
+    return PaletteResolution(default_overlay_palette(appearance), "default")
 
 
 def overlay_palette_from_config(config) -> OverlayPalette:
@@ -537,19 +645,52 @@ def overlay_palette_from_config(config) -> OverlayPalette:
 
 
 def glass_overlay_palette(palette: OverlayPalette) -> OverlayPalette:
-    """Lower surface alphas so native macOS blur shows through the tint."""
-    return OverlayPalette(
-        background=_with_alpha(palette.background, 0.42),
-        panel=_with_alpha(palette.panel, 0.34),
-        field_bg=_with_alpha(palette.field_bg, 0.24),
-        field_border=_with_alpha(palette.field_border, 0.42),
-        hover=_with_alpha(palette.hover, 0.22),
-        separator=_with_alpha(palette.separator, 0.28),
-        text=palette.text,
-        muted=palette.muted,
-        accent=palette.accent,
-        accent_text=palette.accent_text,
+    """Adapt ``palette`` for text and fills sitting directly on native glass.
+
+    Regular Liquid Glass already adapts per pixel to whatever is behind it, so
+    ``background`` is only a hint of the palette's hue; a stronger tint would
+    flatten the glass. Text gets maximum contrast because the glass can reach
+    mid-gray over an opposite-colored window.
+    """
+    light = _spec_is_dark(palette.text)
+    text = palette.text
+    if not light and text == OverlayPalette().text:
+        text = "#ffffff"
+    return replace(
+        palette,
+        background=_with_alpha(palette.background, 0.08),
+        panel=_with_alpha(palette.panel, 0.05),
+        field_bg=_with_alpha(palette.field_bg, 0.10),
+        field_border=_with_alpha(palette.field_border, 0.12 if light else 0.26),
+        hover=_with_alpha(palette.hover, 0.10 if light else 0.12),
+        separator=_with_alpha(palette.separator, 0.14 if light else 0.22),
+        text=text,
+        muted=_with_alpha(text, 0.85),
     )
+
+
+def scrollbar_style(ov: OverlayPalette) -> str:
+    """Stylesheet for a slim, trackless scroll bar that suits the glass."""
+    return (
+        "QScrollBar:vertical{background:transparent;border:none;width:6px;margin:0;}"
+        f"QScrollBar::handle:vertical{{background:{ov.separator};"
+        "border-radius:3px;min-height:24px;}"
+        "QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{height:0;}"
+        "QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical{background:none;}"
+    )
+
+
+def paint_styled_background(widget) -> None:
+    """Paint ``widget``'s own stylesheet background; call from ``paintEvent``.
+
+    Qt skips this for ``WA_TranslucentBackground`` windows even when
+    ``WA_StyledBackground`` is set, which would drop the overlay's base tint.
+    """
+    option = QStyleOption()
+    option.initFrom(widget)
+    painter = QPainter(widget)
+    widget.style().drawPrimitive(QStyle.PE_Widget, option, painter, widget)
+    painter.end()
 
 
 def glass_enabled_for(config) -> bool:

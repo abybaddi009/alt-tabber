@@ -1,4 +1,4 @@
-"""Launcher palette: frameless, full-screen overview window.
+"""Launcher palette: frameless, centered overview window.
 
 Three-section layout inspired by KDE's Present Windows overview:
 
@@ -21,7 +21,7 @@ Three-section layout inspired by KDE's Present Windows overview:
     │  └────────┘ └────────┘                               │
     └──────────────────────────────────────────────────────┘
 
-The window fills most of the screen. Typing filters both the result list
+The window is a compact panel centered on the screen. Typing filters both the result list
 and the thumbnail grid. Thumbnails shrink so all open windows are visible
 at once — no scrolling needed. Enter activates the selected list result;
 clicking a thumbnail activates that window directly.
@@ -33,7 +33,7 @@ import math
 import sys
 
 from PySide6.QtCore import QEvent, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QFontMetrics, QIcon, QPixmap
+from PySide6.QtGui import QFontMetrics, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -49,15 +49,24 @@ from ..backends.base import AppProvider, WindowProvider
 from .config import Config
 from .matcher import Result, match
 from .mru import MRUTracker, WindowMRUTracker
-from .previews import PreviewLoader
+from .previews import PreviewService
 from .screens import target_screen
 from .sources import load_sources
-from .switcher import _FlowContainer, _ItemWidget, _WindowEntry
+from .switcher import (
+    _cached_scaled_icon,
+    _FlowContainer,
+    _ItemWidget,
+    _WindowEntry,
+)
 from .theme import (
     OverlayPalette,
     Tokens,
+    OVERLAY_RADIUS,
+    SELECTION_RADIUS,
     glass_enabled_for,
+    scrollbar_style,
     glass_overlay_palette,
+    paint_styled_background,
     overlay_palette_from_config,
     ui_scale,
 )
@@ -67,6 +76,10 @@ from .theme import (
 # Overview grid
 # ---------------------------------------------------------------------------
 
+
+# Palette window size at the "small" UI size; larger tiers scale it up.
+_PALETTE_W = 900
+_PALETTE_H = 560
 
 # Default (maximum) tile dimensions. Tiles shrink below these to fit.
 _MAX_PREVIEW_W = 220
@@ -83,53 +96,58 @@ _TILE_GAP = 16
 _CONTAINER_MARGIN = 14
 
 
-def _compute_tile_size(
-    n_entries: int, avail_w: int, avail_h: int, scale: float = 1.0
-) -> tuple[int, int]:
-    """Return ``(preview_w, preview_h)`` so all tiles fit without scrolling.
+# When the preferred UI size can't fit every tile, chrome and gaps shrink in
+# steps down to this scale before previews go below their readable minimum.
+_MIN_TILE_SCALE = 0.7
 
-    Tries every column count from 1..N and picks the one that yields the
-    largest tile size that still fits within the available area. ``scale``
-    multiplies the base tile constants (max preview size, tile chrome
-    overhead, gap) so a UI size tier can grow tiles without changing the
-    shrink-to-fit math.
+
+def _fit_tiles(
+    n_entries: int, avail_w: int, avail_h: int, scale: float, min_pw: int
+) -> tuple[int, int] | None:
+    """Largest ``(preview_w, preview_h)`` that fits every tile, or ``None``.
+
+    Uses the same rounding as ``_ItemWidget`` and the grid's spacing, so a
+    size returned here fits when laid out for real.
     """
-    if n_entries <= 0 or avail_w <= 0 or avail_h <= 0:
-        return int(_MAX_PREVIEW_W * scale), int(_MAX_PREVIEW_H * scale)
-
-    max_pw = _MAX_PREVIEW_W * scale
-    max_ph = _MAX_PREVIEW_H * scale
-    w_overhead = _TILE_W_OVERHEAD * scale
-    h_overhead = _TILE_H_OVERHEAD * scale
-    gap = _TILE_GAP * scale
-
-    best = (max(48, int(64 * scale)), max(30, int(40 * scale)))  # minimum floor
+    aspect = _MAX_PREVIEW_W / _MAX_PREVIEW_H
+    w_overhead = round(_TILE_W_OVERHEAD * scale)
+    h_overhead = round(_TILE_H_OVERHEAD * scale)
+    gap = int(_TILE_GAP * scale)
+    best: tuple[int, int] | None = None
     for cols in range(1, n_entries + 1):
         rows = math.ceil(n_entries / cols)
-        # Width budget per tile (accounting for gaps + margins).
-        w_per_tile = (avail_w - gap * (cols - 1)) / cols
-        h_per_tile = (avail_h - gap * (rows - 1)) / rows
-        # Convert to preview image area (subtract chrome).
-        pw = w_per_tile - w_overhead
-        ph = h_per_tile - h_overhead
+        pw = (avail_w - gap * (cols - 1)) // cols - w_overhead
+        ph = (avail_h - gap * (rows - 1)) // rows - h_overhead
         if pw <= 0 or ph <= 0:
             continue
-        # Maintain the preview aspect ratio (176:110 ≈ 1.6).
-        aspect = _MAX_PREVIEW_W / _MAX_PREVIEW_H
-        if pw / ph > aspect:
-            ph_adj = pw / aspect
-            pw_adj = pw
-        else:
-            pw_adj = ph * aspect
-            ph_adj = ph
-        # Cap at the maximum tile size.
-        pw_adj = min(pw_adj, max_pw)
-        ph_adj = min(ph_adj, max_ph)
-        pw_adj = max(pw_adj, 48)
-        ph_adj = max(ph_adj, 30)
-        if pw_adj > best[0]:
-            best = (int(pw_adj), int(ph_adj))
+        # Shrink the looser side to keep the preview aspect ratio.
+        pw = min(pw, int(ph * aspect), int(_MAX_PREVIEW_W * scale))
+        ph = min(ph, int(pw / aspect), int(_MAX_PREVIEW_H * scale))
+        if pw >= min_pw and ph > 0 and (best is None or pw > best[0]):
+            best = (pw, ph)
     return best
+
+
+def _compute_tile_size(
+    n_entries: int, avail_w: int, avail_h: int, scale: float = 1.0
+) -> tuple[int, int, float]:
+    """Return ``(preview_w, preview_h, tile_scale)`` so all tiles fit.
+
+    ``tile_scale`` is ``scale`` unless there are too many windows for it, in
+    which case it drops toward ``_MIN_TILE_SCALE``.
+    """
+    if n_entries <= 0 or avail_w <= 0 or avail_h <= 0:
+        return int(_MAX_PREVIEW_W * scale), int(_MAX_PREVIEW_H * scale), scale
+    tile_scale = scale
+    while True:
+        fit = _fit_tiles(n_entries, avail_w, avail_h, tile_scale, int(64 * tile_scale))
+        if fit is not None:
+            return (*fit, tile_scale)
+        if tile_scale <= _MIN_TILE_SCALE:
+            break
+        tile_scale = max(_MIN_TILE_SCALE, tile_scale - 0.1)
+    fit = _fit_tiles(n_entries, avail_w, avail_h, tile_scale, 1)
+    return (*(fit or (48, 30)), tile_scale)
 
 
 class _OverviewGrid(QWidget):
@@ -159,7 +177,8 @@ class _OverviewGrid(QWidget):
         # reconstructing every one (each construction re-scales pixmaps and
         # builds a widget tree, which was the actual per-keystroke cost).
         self._tile_cache: dict[int, _ItemWidget] = {}
-        self._tile_size: tuple[int, int] | None = None
+        self._tile_size: tuple[int, int, float] | None = None
+        self._placeholders: dict[str | None, QPixmap] = {}
         # Hover-driven highlighting is gated behind an explicit arm so a
         # tile that merely renders under an already-stationary cursor
         # doesn't light up on its own; only an actual mouse move after the
@@ -170,7 +189,7 @@ class _OverviewGrid(QWidget):
         self._container = _FlowContainer()
         self._container.setObjectName("overviewBox")
         self._container.setStyleSheet(
-            f"#overviewBox{{background:{self._overlay.panel};border-radius:12px;}}"
+            "#overviewBox{background:transparent;}"
         )
         margin = int(_CONTAINER_MARGIN * scale)
         gap = int(_TILE_GAP * scale)
@@ -184,12 +203,17 @@ class _OverviewGrid(QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(self._container, stretch=1, alignment=Qt.AlignCenter)
 
-        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        # Ignored, not Expanding: the grid is sized from this widget, so its
+        # current size must not become a minimum that holds the widget open
+        # (and pushes the results list) when tiles need to shrink.
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
 
     def set_overlay_palette(self, overlay: OverlayPalette) -> None:
+        if overlay != self._overlay:
+            self._tile_cache = {}  # tiles bake in their colors
         self._overlay = overlay
         self._container.setStyleSheet(
-            f"#overviewBox{{background:{overlay.panel};border-radius:12px;}}"
+            "#overviewBox{background:transparent;}"
         )
 
     def set_scale(self, scale: float) -> None:
@@ -236,10 +260,13 @@ class _OverviewGrid(QWidget):
         avail_h = self.height() - margin * 2
         if avail_w <= 0 or avail_h <= 0:
             return
-        pw, ph = _compute_tile_size(
+        pw, ph, tile_scale = _compute_tile_size(
             len(self._entries), avail_w, avail_h, self._scale
         )
-        self._rebuild_tiles(pw, ph, avail_w)
+        gap = int(_TILE_GAP * tile_scale)
+        self._container.set_spacing(gap, gap)
+        # The container subtracts its own margins from this width.
+        self._rebuild_tiles(pw, ph, tile_scale, self.width())
 
     def set_entries(
         self,
@@ -302,15 +329,45 @@ class _OverviewGrid(QWidget):
         if self._hover_armed:
             self.highlight_window(window_id)
 
-    def _rebuild_tiles(self, pw: int, ph: int, avail_w: int) -> None:
+    def _placeholder(self, icon_path: str | None, pw: int, ph: int) -> QPixmap:
+        """App icon centered on a preview-sized transparent pixmap.
+
+        Keeps every tile the same size whether or not its preview exists, so
+        the grid fits and doesn't reflow while captures stream in.
+        """
+        pix = self._placeholders.get(icon_path)
+        if pix is None:
+            dpr = self.devicePixelRatioF()
+            pix = QPixmap(round(pw * dpr), round(ph * dpr))
+            pix.setDevicePixelRatio(dpr)
+            pix.fill(Qt.transparent)
+            icon = _cached_scaled_icon(
+                icon_path, max(12, min(round(64 * self._scale), ph - 8))
+            )
+            if not icon.isNull():
+                size = icon.deviceIndependentSize()
+                painter = QPainter(pix)
+                painter.drawPixmap(
+                    round((pw - size.width()) / 2),
+                    round((ph - size.height()) / 2),
+                    icon,
+                )
+                painter.end()
+            self._placeholders[icon_path] = pix
+        return pix
+
+    def _rebuild_tiles(
+        self, pw: int, ph: int, tile_scale: float, max_width: int
+    ) -> None:
         # A tile's dimensions are baked into its layout at construction time
         # (see ``_ItemWidget.__init__``), so a size change invalidates every
         # cached tile; otherwise entries unchanged since the last rebuild
         # (the common case: filtering as-you-type on a stable window list)
         # reuse their existing widget instead of being reconstructed.
-        if (pw, ph) != self._tile_size:
+        if (pw, ph, tile_scale) != self._tile_size:
             self._tile_cache = {}
-            self._tile_size = (pw, ph)
+            self._placeholders = {}
+            self._tile_size = (pw, ph, tile_scale)
         old_cache = self._tile_cache
         new_cache: dict[int, _ItemWidget] = {}
         tiles: list[_ItemWidget] = []
@@ -318,15 +375,30 @@ class _OverviewGrid(QWidget):
             pix = self._previews.get(e.window_id)
             signature = (e.title, e.icon_path, id(pix))
             cached = old_cache.get(e.window_id)
-            if cached is not None and getattr(cached, "_signature", None) == signature:
+            cached_sig = getattr(cached, "_signature", None)
+            if cached is not None and cached_sig == signature:
+                tile = cached
+            elif (
+                cached is not None
+                and cached_sig is not None
+                and cached_sig[0] == e.title
+                and cached_sig[1] == e.icon_path
+                and getattr(cached, "_has_preview", False)
+                and pix is not None
+                and not pix.isNull()
+                and cached.set_preview_pixmap(pix)
+            ):
+                cached._signature = signature  # type: ignore[attr-defined]
                 tile = cached
             else:
                 tile = _ItemWidget(
                     e.icon_path,
                     e.title or e.app_name,
-                    preview=pix,
+                    preview=pix
+                    if pix is not None and not pix.isNull()
+                    else self._placeholder(e.icon_path, pw, ph),
                     preview_size=(pw, ph),
-                    scale=self._scale,
+                    scale=tile_scale,
                     closable=True,
                     overlay=self._overlay,
                 )
@@ -340,7 +412,7 @@ class _OverviewGrid(QWidget):
         self._tile_cache = new_cache
         # Wrap rows against the real available width, not the container's
         # own (self-sizing) current width -- see the note in ``_relayout``.
-        self._container.set_max_content_width(avail_w)
+        self._container.set_max_content_width(max_width)
         self._container.set_tiles(tiles)
 
     def _on_tile_clicked(self, tile: _ItemWidget) -> None:
@@ -369,7 +441,9 @@ class PaletteWindow(QWidget):
     selection_made = Signal(object)  # Result
     dismissed = Signal()
 
-    def __init__(self, config: Config) -> None:
+    def __init__(
+        self, config: Config, preview_service: PreviewService | None = None
+    ) -> None:
         super().__init__()
         self.config = config
         self._glass_requested = glass_enabled_for(config)
@@ -386,9 +460,9 @@ class PaletteWindow(QWidget):
         self._mru: MRUTracker | None = None
         self._wmru: WindowMRUTracker | None = None
         self._sources: list = load_sources()
-        self._tile_previews_cache: dict[int, QPixmap] = {}
-        self._preview_loader = PreviewLoader()
-        self._preview_loader.preview_ready.connect(self._on_preview_ready)
+        self._previews = preview_service or PreviewService()
+        self._preview_cache = self._previews.cache
+        self._preview_cache.changed.connect(self._on_cached_preview)
         # Previews arrive one window at a time; coalesce them so a burst of
         # arrivals costs one grid relayout rather than one per window.
         self._preview_flush_timer = QTimer(self)
@@ -429,13 +503,18 @@ class PaletteWindow(QWidget):
 
         # --- Results list ---
         # QListWidget is a QFrame subclass, so (unlike a plain QWidget) it
-        # can paint its own stylesheet background directly -- give it the
-        # same card treatment as #overviewBox instead of leaving it
-        # "transparent" and dependent on the window behind it.
+        # can paint its own stylesheet background; it stays transparent so
+        # rows sit directly on the window's single sheet.
         self._list = QListWidget()
         self._list.setObjectName("resultsBox")
         self._list.setFocusPolicy(Qt.NoFocus)
         self._list.setUniformItemSizes(True)
+        # Long window titles must elide to the palette width instead of
+        # stretching the list's scrollable content and adding a horizontal
+        # scrollbar. With horizontal scrolling off, the default item
+        # delegate elides text at the viewport edge.
+        self._list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._list.setTextElideMode(Qt.ElideRight)
         # Pin the list to the top of the body so it stays right below the
         # search field regardless of whether the overview grid is visible.
         # QListWidget's default vertical policy is Expanding; when the
@@ -458,12 +537,17 @@ class PaletteWindow(QWidget):
         body_lay.setSpacing(10)
         body_lay.addWidget(self._list, alignment=Qt.AlignTop)
         body_lay.addWidget(self._overview, stretch=1)
-        body_lay.addStretch(1)
+        # No stretch factor: only fills in when the overview is hidden, so the
+        # overview otherwise gets all the space below the list.
+        body_lay.addStretch(0)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(10)
         layout.addWidget(self._field)
+        self._divider = QFrame()
+        self._divider.setFixedHeight(1)
+        layout.addWidget(self._divider)
         layout.addWidget(self._body, stretch=1)
 
         self._field.installEventFilter(self)
@@ -474,7 +558,7 @@ class PaletteWindow(QWidget):
         QApplication.instance().installEventFilter(self)
 
         self.setStyleSheet(
-            f"PaletteWindow{{background:{self._overlay.background};border-radius:16px;}}"
+            f"PaletteWindow{{background:{self._overlay.background};border-radius:{OVERLAY_RADIUS}px;}}"
         )
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         # Plain QWidgets don't paint a stylesheet ``background`` on their own
@@ -502,35 +586,39 @@ class PaletteWindow(QWidget):
         """
         scale = ui_scale(self.config.ui_size)
         self._scale = scale
-        tokens = self._tokens
+        # Fresh each time: the highlight color changes with Light/Dark.
+        tokens = self._tokens = Tokens()
         ov = self._overlay
         accent = ov.accent or tokens.accent
         accent_text = ov.accent_text or tokens.accent_text
         self._overview.set_overlay_palette(ov)
         self.setStyleSheet(
-            f"PaletteWindow{{background:{ov.background};border-radius:16px;}}"
+            f"PaletteWindow{{background:{ov.background};border-radius:{OVERLAY_RADIUS}px;}}"
         )
 
-        field_font_px = max(11, round(15 * scale))
+        field_font_px = max(11, round(20 * scale))
         field_pad_v = max(6, round(10 * scale))
         field_pad_h = max(10, round(14 * scale))
         self._field.setStyleSheet(
-            f"QLineEdit{{background:{ov.field_bg};border:1px solid {ov.field_border};"
-            f"border-radius:12px;padding:{field_pad_v}px {field_pad_h}px;"
+            f"QLineEdit{{background:transparent;border:none;"
+            f"padding:{field_pad_v}px {field_pad_h}px;"
             f"font-size:{field_font_px}px;color:{ov.text};"
             f"selection-background-color:{accent};}}"
-            f"QLineEdit:focus{{border-color:{accent};}}"
         )
+
+        self._divider.setStyleSheet(f"background:{ov.separator};border:none;")
 
         list_font_px = max(10, round(13 * scale))
         item_pad_v = max(4, round(6 * scale))
         item_pad_h = max(6, round(8 * scale))
         self._list.setStyleSheet(
-            f"#resultsBox{{background:{ov.panel};border:none;border-radius:12px;"
+            f"#resultsBox{{background:transparent;border:none;"
             f"outline:0;color:{ov.text};font-size:{list_font_px}px;padding:6px;}}"
-            f"QListWidget::item{{padding:{item_pad_v}px {item_pad_h}px;border-radius:6px;}}"
+            f"QListWidget::item{{padding:{item_pad_v}px {item_pad_h}px;"
+            f"border-radius:{SELECTION_RADIUS}px;}}"
             f"QListWidget::item:selected{{background:{accent};color:{accent_text};}}"
             f"QListWidget::item:hover:!selected{{background:{ov.hover};}}"
+            + scrollbar_style(ov)
         )
         icon_px = max(16, round(20 * scale))
         self._list.setIconSize(QSize(icon_px, icon_px))
@@ -583,10 +671,6 @@ class PaletteWindow(QWidget):
         self._field.setText(initial_query)
         self._field.blockSignals(False)
         self._reset_selection(initial_query)
-        # Drop last session's previews; tiles show app icons until this
-        # session's captures stream in (started after show(), below).
-        self._preview_loader.cancel()
-        self._tile_previews_cache = {}
         self._refresh_timer.stop()
         self._refresh(initial_query)
         current = self.screen() if hasattr(self, "screen") else None
@@ -595,16 +679,18 @@ class PaletteWindow(QWidget):
         )
         if screen is not None:
             sg = screen.availableGeometry()
-            # Fill most of the screen, leaving a gutter around the edges.
+            # A compact centered panel, capped to small screens with a gutter.
             gutter = 48
-            w = sg.width() - gutter * 2
-            h = sg.height() - gutter * 2
+            w = min(round(_PALETTE_W * self._scale), sg.width() - gutter * 2)
+            h = min(round(_PALETTE_H * self._scale), sg.height() - gutter * 2)
             self.setFixedSize(w, h)
             x = sg.center().x() - w // 2
             y = sg.center().y() - h // 2
             self.move(x, y)
         else:
-            self.setFixedSize(900, 600)
+            self.setFixedSize(
+                round(_PALETTE_W * self._scale), round(_PALETTE_H * self._scale)
+            )
         # setFixedSize() above changes the overview grid's allocated size,
         # but _refresh() already ran (and laid out tiles) against whatever
         # size the window had before this resize -- force one more pass now
@@ -649,7 +735,12 @@ class PaletteWindow(QWidget):
             return
         from ..platform.macos.glass import apply_glass
 
-        active = apply_glass(self, enabled=self._glass_requested, radius=16.0)
+        active = apply_glass(
+            self,
+            enabled=self._glass_requested,
+            radius=OVERLAY_RADIUS,
+            shadow=False,
+        )
         if self._glass_requested and not active:
             # Native vibrancy failed despite preflight; fall back to solid
             # chrome rather than leaving an unblurred translucent tint.
@@ -659,10 +750,19 @@ class PaletteWindow(QWidget):
 
     def hide_palette(self) -> None:
         self._refresh_timer.stop()
-        self._preview_loader.cancel()
         self._preview_flush_timer.stop()
         self.hide()
         self.dismissed.emit()
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt override
+        paint_styled_background(self)
+
+    def hideEvent(self, event) -> None:  # noqa: N802 - Qt override
+        if sys.platform == "darwin":
+            from ..platform.macos.glass import apply_glass
+
+            apply_glass(self, enabled=False)
+        super().hideEvent(event)
 
     # ---- events ----
 
@@ -753,8 +853,8 @@ class PaletteWindow(QWidget):
 
         Uses the window list ``_refresh`` already fetched (MRU-ordered, so
         the most relevant tiles fill in first) instead of enumerating
-        windows a second time. Previews live for one palette session
-        (show -> hide) and are recaptured on the next show.
+        windows a second time. Cached thumbnails are already on screen;
+        this refreshes them in the background.
         """
         if self._window_provider is None:
             return
@@ -765,24 +865,28 @@ class PaletteWindow(QWidget):
             for w in self._all_windows
             if not w.is_minimized and w.window_id > 0
         ]
-        self._preview_loader.start(self._window_provider, ids)
+        selected_id = None
+        row = self._list.currentRow()
+        if 0 <= row < len(self._results):
+            r = self._results[row]
+            if r.is_window and r.window_id is not None:
+                selected_id = r.window_id
+        self._previews.request_foreground(
+            self._window_provider, ids, selected_id=selected_id
+        )
 
-    def _on_preview_ready(self, gen: int, window_id: int, data: bytes | None) -> None:
-        if gen != self._preview_loader.generation or not self.isVisible():
+    def _on_cached_preview(self, window_id: int) -> None:
+        if not self.isVisible():
             return
-        if not data:
+        if not self.config.palette.overview_enabled:
             return
-        pix = QPixmap()
-        pix.loadFromData(data)
-        if pix.isNull():
-            return
-        self._tile_previews_cache[window_id] = pix
         if not self._preview_flush_timer.isActive():
             self._preview_flush_timer.start()
 
     def _flush_previews(self) -> None:
         if self.isVisible() and self.config.palette.overview_enabled:
-            self._overview.set_previews(self._tile_previews_cache)
+            self._overview.set_previews(self._preview_cache.snapshot())
+            self._sync_overview_highlight()
 
     def _order_windows_mru(self, windows: list) -> list:
         """Return ``windows`` ordered by per-window MRU (most recent first).
@@ -825,6 +929,8 @@ class PaletteWindow(QWidget):
             if pix.isNull():
                 return None
             icon = QIcon(pix)
+            # Without this Qt dims the icon on the selected row.
+            icon.addPixmap(pix, QIcon.Selected)
             self._icon_cache[path] = icon
         return icon
 
@@ -845,6 +951,7 @@ class PaletteWindow(QWidget):
         windows = self._order_windows_mru(windows)
         apps = self._order_apps_mru(apps)
         self._all_windows = windows
+        self._previews.sync_windows([w.window_id for w in windows])
         self._results = match(text, windows, apps, self.config.palette)
         for src in self._sources:
             try:
@@ -913,7 +1020,7 @@ class PaletteWindow(QWidget):
             self._overview.hide()
             return
         self._overview.show()
-        self._overview.set_entries(entries, self._tile_previews_cache)
+        self._overview.set_entries(entries, self._preview_cache.snapshot())
 
     def _activate_selected(self) -> None:
         row = self._list.currentRow()
@@ -971,7 +1078,7 @@ class PaletteWindow(QWidget):
         self._all_windows = [
             w for w in self._all_windows if w.window_id != window_id
         ]
-        self._tile_previews_cache.pop(window_id, None)
+        self._previews.discard_window(window_id)
         self._results = [
             r
             for r in self._results

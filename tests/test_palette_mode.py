@@ -60,6 +60,42 @@ def test_apps_mode_keeps_only_apps(qapp) -> None:
         palette.deleteLater()
 
 
+def test_long_result_elides_without_horizontal_scroll(qapp) -> None:
+    from PySide6.QtCore import Qt
+
+    long_title = "A very long window title " * 80
+
+    class LongWindows(FakeWindows):
+        def list_windows(self):
+            return [
+                WindowInfo(
+                    app_name="Firefox",
+                    window_title=long_title,
+                    window_id=10,
+                    bundle_id="firefox",
+                )
+            ]
+
+    palette = _palette()
+    try:
+        palette.set_providers(LongWindows(), FakeApps())
+        palette._mode = "windows"
+        palette._refresh("")
+        palette.resize(900, 560)
+        palette.show()
+        qapp.processEvents()
+
+        assert palette._list.horizontalScrollBarPolicy() == Qt.ScrollBarAlwaysOff
+        assert palette._list.textElideMode() == Qt.ElideRight
+        assert palette._list.horizontalScrollBar().maximum() == 0
+        item = palette._list.item(0)
+        assert item.text() == long_title
+        assert not palette._list.horizontalScrollBar().isVisible()
+    finally:
+        palette.hide()
+        palette.deleteLater()
+
+
 def test_show_palette_applies_initial_query_and_mode(monkeypatch, qapp) -> None:
     from PySide6.QtCore import Qt
     from PySide6.QtTest import QTest

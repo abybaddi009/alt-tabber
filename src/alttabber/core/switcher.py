@@ -12,9 +12,11 @@ import sys
 
 from dataclasses import dataclass
 
-from PySide6.QtCore import QObject, QPoint, QRect, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QCursor, QFont, QFontMetrics, QIcon, QPainter, QPixmap
+from PySide6.QtCore import QObject, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QCursor, QFont, QFontMetrics, QIcon, QPainter, QPainterPath, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import (
+    QApplication,
+    QGraphicsDropShadowEffect,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -29,13 +31,16 @@ from .activation import activate_window_reliably
 from .config import Config
 from .mru import MRUTracker, WindowMRUTracker
 from .paths import close_icon_path
-from .previews import PreviewLoader
+from .previews import PreviewService
 from .screens import target_screen
 from .theme import (
     OverlayPalette,
     Tokens,
+    OVERLAY_RADIUS,
+    SELECTION_RADIUS,
     glass_enabled_for,
     glass_overlay_palette,
+    paint_styled_background,
     overlay_palette_from_config,
     ui_scale,
 )
@@ -76,6 +81,20 @@ class _WindowEntry:
 _icon_pixmap_cache: dict[tuple[str, int], QPixmap] = {}
 
 
+def _scaled_for_screen(pix: QPixmap, width: int, height: int) -> QPixmap:
+    """Aspect-fit ``pix`` to a logical size at full Retina/HiDPI resolution."""
+    app = QApplication.instance()
+    dpr = app.devicePixelRatio() if app is not None else 1.0
+    out = pix.scaled(
+        round(width * dpr),
+        round(height * dpr),
+        Qt.KeepAspectRatio,
+        Qt.SmoothTransformation,
+    )
+    out.setDevicePixelRatio(dpr)
+    return out
+
+
 def _cached_scaled_icon(icon_path: str | None, size: int) -> QPixmap:
     """Return ``icon_path`` decoded and scaled to ``size``, cached by path+size.
 
@@ -91,7 +110,7 @@ def _cached_scaled_icon(icon_path: str | None, size: int) -> QPixmap:
     if pix is None:
         raw = QPixmap(icon_path)
         pix = (
-            raw.scaled(size, size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            _scaled_for_screen(raw, size, size)
             if not raw.isNull()
             else raw
         )
@@ -147,6 +166,27 @@ def _parse_qcolor(value: str, fallback: QColor) -> QColor:
     return fallback
 
 
+# Corner radius of window thumbnails, in tiles and the large preview.
+_PREVIEW_RADIUS = 8
+
+
+def _rounded_pixmap(pix: QPixmap) -> QPixmap:
+    """Return ``pix`` clipped to rounded corners."""
+    if pix.isNull():
+        return pix
+    out = QPixmap(pix.size())
+    out.setDevicePixelRatio(pix.devicePixelRatio())
+    out.fill(Qt.transparent)
+    path = QPainterPath()
+    path.addRoundedRect(QRectF(QPointF(0, 0), out.deviceIndependentSize()), _PREVIEW_RADIUS, _PREVIEW_RADIUS)
+    painter = QPainter(out)
+    painter.setRenderHint(QPainter.Antialiasing)
+    painter.setClipPath(path)
+    painter.drawPixmap(0, 0, pix)
+    painter.end()
+    return out
+
+
 def _palette_accent(overlay: OverlayPalette) -> str:
     if overlay.accent:
         return overlay.accent
@@ -176,7 +216,7 @@ def _with_count_badge(
     fm = QFontMetrics(font)
     h = max(14, round(18 * scale))
     w = max(h, fm.horizontalAdvance(text) + round(10 * scale))
-    rect = QRect(out.width() - w - 3, 3, w, h)
+    rect = QRect(round(out.deviceIndependentSize().width()) - w - 3, 3, w, h)
     accent = _palette_accent(overlay) if overlay is not None else ""
     badge_bg = (
         _parse_qcolor(accent, QColor(59, 130, 246))
@@ -238,6 +278,12 @@ class _ItemWidget(QFrame):
         self._overlay = overlay or OverlayPalette()
         self.setObjectName("switcherItem")
         has_preview = preview is not None and not preview.isNull()
+        self._has_preview = has_preview
+        self._preview_size = preview_size
+        self._badge_count = badge_count
+        self._scale = scale
+        self._pointer_inside = False
+        self._close_btn: QToolButton | None = None
 
         app_icon_px = max(24, round(64 * scale))
         inline_icon_px = max(12, round(16 * scale))
@@ -250,12 +296,16 @@ class _ItemWidget(QFrame):
         image_lbl.setAlignment(Qt.AlignCenter)
         if has_preview:
             image_lbl.setFixedSize(*preview_size)
-            pix = preview.scaled(
-                *preview_size, Qt.KeepAspectRatio, Qt.SmoothTransformation
-            )
+            pix = _scaled_for_screen(preview, *preview_size)
+            pix = _rounded_pixmap(pix)
             if badge_count:
                 pix = _with_count_badge(pix, badge_count, scale, self._overlay)
             image_lbl.setPixmap(pix)
+            shadow = QGraphicsDropShadowEffect(image_lbl)
+            shadow.setBlurRadius(10)
+            shadow.setOffset(0, 2)
+            shadow.setColor(QColor(0, 0, 0, 90))
+            image_lbl.setGraphicsEffect(shadow)
         else:
             pix = _cached_scaled_icon(icon_path, app_icon_px)
             if not pix.isNull():
@@ -307,23 +357,35 @@ class _ItemWidget(QFrame):
             self.setFixedSize(preview_size[0] + w_overhead, preview_size[1] + h_overhead)
         else:
             self.setFixedSize(max(72, round(108 * scale)), max(72, round(110 * scale)))
+        self._text_lbl = text_lbl
         self._update_style()
         self._closable = closable
-        self._close_btn: QToolButton | None = None
         if closable:
             self._build_close_button(scale)
 
+    def set_preview_pixmap(self, preview: QPixmap) -> bool:
+        """Swap this tile's thumbnail in place (same size, same selection)."""
+        if not self._has_preview or preview is None or preview.isNull():
+            return False
+        pix = _scaled_for_screen(preview, *self._preview_size)
+        pix = _rounded_pixmap(pix)
+        if self._badge_count:
+            pix = _with_count_badge(
+                pix, self._badge_count, self._scale, self._overlay
+            )
+        self._image_lbl.setPixmap(pix)
+        self.update()
+        return True
+
     def _build_close_button(self, scale: float) -> None:
-        """Create the top-right close affordance, always visible.
+        """Create the top-right close affordance.
 
         A small button parented to the tile (not to the layout, so it
         floats over the image's top-right corner rather than taking a
         layout cell). Positioned in :meth:`resizeEvent` against the image
         label's live geometry so it tracks the image regardless of whether
-        the tile renders a preview thumbnail or a bare icon. Visible on
-        every closable tile from the start so the affordance is
-        discoverable without a mouse hover -- the switcher/palette are
-        primarily keyboard-driven, but every tile still advertises close.
+        the tile renders a preview thumbnail or a bare icon. Shown only while
+        the tile is selected or under the pointer, to keep the strip quiet.
 
         Uses the bundled ``assets/close.png`` icon (scaled to the button
         and cached by size so the 512px source is only decoded once per
@@ -336,7 +398,6 @@ class _ItemWidget(QFrame):
         btn.setCursor(Qt.PointingHandCursor)
         btn.setAutoRaise(True)
         btn.setFocusPolicy(Qt.NoFocus)
-        btn.setVisible(True)
         icon = _close_icon(diameter)
         if icon is not None:
             btn.setIcon(icon)
@@ -352,6 +413,7 @@ class _ItemWidget(QFrame):
         )
         btn.clicked.connect(self.close_clicked.emit)
         self._close_btn = btn
+        self._update_close_visibility()
         self._position_close_button()
 
     def _position_close_button(self) -> None:
@@ -382,21 +444,50 @@ class _ItemWidget(QFrame):
         super().mousePressEvent(event)
 
     def enterEvent(self, event) -> None:  # noqa: N802 - Qt override
+        self._pointer_inside = True
+        self._update_close_visibility()
         self.hovered.emit()
         super().enterEvent(event)
 
+    def leaveEvent(self, event) -> None:  # noqa: N802 - Qt override
+        self._pointer_inside = False
+        self._update_close_visibility()
+        super().leaveEvent(event)
+
     def _update_style(self) -> None:
         ov = self._overlay
-        if self._selected:
-            self.setStyleSheet(
-                f"_ItemWidget{{background:{_palette_accent(ov)};border-radius:8px;}}"
-                f"QLabel{{color:{_palette_accent_text(ov)};}}"
-            )
-        else:
-            self.setStyleSheet(
-                f"_ItemWidget{{background:{ov.hover};border-radius:8px;}}"
-                f"QLabel{{color:{ov.text};}}"
-            )
+        # Only the selected tile gets a fill; the rest sit on the glass.
+        fill = ov.hover if self._selected else "transparent"
+        color = ov.text if self._selected else ov.muted
+        self.setStyleSheet(
+            f"_ItemWidget{{background:{fill};border-radius:{SELECTION_RADIUS}px;}}"
+            f"QLabel{{background:transparent;color:{color};}}"
+        )
+        self._update_close_visibility()
+        self.update()
+
+    def _update_close_visibility(self) -> None:
+        if self._close_btn is not None:
+            self._close_btn.setVisible(self._selected or self._pointer_inside)
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt override
+        super().paintEvent(event)
+        if not (self._selected and self._has_preview):
+            return
+        # Accent outline hugging the (aspect-fit, centered) thumbnail.
+        rect = QRect(QPoint(0, 0), self._image_lbl.pixmap().deviceIndependentSize().toSize())
+        rect.moveCenter(self._image_lbl.geometry().center())
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        # The system accent, not the text-selection color Tokens uses: that one
+        # is too close to the glass for a thin line in dark mode.
+        system = QApplication.palette().color(QPalette.Accent)
+        accent = _parse_qcolor(self._overlay.accent or "", system)
+        painter.setPen(QPen(accent, 2))
+        painter.setBrush(Qt.NoBrush)
+        radius = _PREVIEW_RADIUS + 2
+        painter.drawRoundedRect(rect.adjusted(-2, -2, 2, 2), radius, radius)
+        painter.end()
 
 
 class _FlowContainer(QFrame):
@@ -549,6 +640,9 @@ class SwitcherOverlay(QWidget):
         self.setAttribute(Qt.WA_ShowWithoutActivating, sys.platform == "darwin")
         self.setAttribute(Qt.WA_DeleteOnClose, False)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
+        # Needed so the root stylesheet can paint the unified glass surface
+        # when glass is active (plain QWidgets don't paint background QSS).
+        self.setAttribute(Qt.WA_StyledBackground, True)
 
         self._overlay_palette = OverlayPalette()
         self._solid_overlay_palette = self._overlay_palette
@@ -565,23 +659,35 @@ class SwitcherOverlay(QWidget):
         self._container.set_spacing(8, 8)
 
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setContentsMargins(10, 10, 10, 10)
         outer.setSpacing(8)
         outer.addWidget(self._preview_label, alignment=Qt.AlignHCenter)
         outer.addWidget(self._container, alignment=Qt.AlignHCenter)
+        self._outer_layout = outer
 
         self.hide()
 
     # ---- population ----
 
     def _apply_overlay_palette(self) -> None:
-        ov = self._overlay_palette
+        # Qt caches a widget's first stylesheet rules until it is polished, so
+        # without this the switch from solid to glass never reaches the root.
+        self.ensurePolished()
+        ov = (
+            self._overlay_palette
+            if self._glass_enabled
+            else self._solid_overlay_palette
+        )
+        # One continuous sheet behind the preview and tile strip, for glass and
+        # solid alike; inner widgets stay transparent so nothing looks nested.
+        self.setStyleSheet(
+            f"SwitcherOverlay{{background:{ov.background};"
+            f"border-radius:{OVERLAY_RADIUS}px;}}"
+        )
         self._preview_label.setStyleSheet(
-            f"background:{ov.panel};border-radius:10px;color:{ov.muted};"
+            f"background:transparent;color:{ov.muted};"
         )
-        self._container.setStyleSheet(
-            f"#switcherBox{{background:{ov.panel};border-radius:14px;}}"
-        )
+        self._container.setStyleSheet("#switcherBox{background:transparent;}")
 
     def set_overlay_palette(
         self, overlay: OverlayPalette, *, solid: OverlayPalette | None = None
@@ -593,6 +699,12 @@ class SwitcherOverlay(QWidget):
 
     def set_glass_enabled(self, enabled: bool) -> None:
         self._glass_enabled = bool(enabled)
+        self._container.set_overlay_palette(
+            self._overlay_palette
+            if self._glass_enabled
+            else self._solid_overlay_palette
+        )
+        self._apply_overlay_palette()
 
     def set_theme(self, theme: str) -> None:
         self._theme = theme
@@ -694,14 +806,50 @@ class SwitcherOverlay(QWidget):
         # changed; without it the flow container would fall back to its
         # default (very wide) bound and lay out a single row.
         self._container.set_max_content_width(self._max_content_width)
+        # Previews make tiles much larger than the initial icon placeholders.
+        # Re-run layout and keep the strip centered on the same screen anchor
+        # once the new size is known, instead of growing only to the right.
+        if self.isVisible():
+            self._recenter_overlay()
 
     def update_tile_previews(self, tile_previews: dict[int, QPixmap]) -> None:
-        """Re-render tiles with previews that arrived after show."""
+        """Refresh tile previews without disturbing selection or layout.
+
+        Thumbnails that replace an already-visible preview are swapped in
+        place.  A tile appearing for the first time still needs its larger
+        preview layout, so that path rebuilds tiles and restores selection.
+        """
         self._tile_previews = tile_previews
         if not self._entries:
             return
-        self._rebuild()
-        self._select(min(self._index, len(self._entries) - 1))
+        can_update_in_place = self._theme == "window_previews"
+        if can_update_in_place:
+            if self._container.count() != len(self._entries):
+                can_update_in_place = False
+            else:
+                for i, e in enumerate(self._entries):
+                    wid = getattr(e, "window_id", None)
+                    pix = tile_previews.get(wid) if wid is not None else None
+                    if pix is None or pix.isNull():
+                        continue
+                    tile = self._container.tile(i)
+                    if tile is None or not getattr(tile, "_has_preview", False):
+                        can_update_in_place = False
+                        break
+        if not can_update_in_place:
+            self._rebuild()
+            self._select(min(self._index, len(self._entries) - 1))
+            return
+        for i, e in enumerate(self._entries):
+            wid = getattr(e, "window_id", None)
+            if wid is None:
+                continue
+            pix = tile_previews.get(wid)
+            if pix is None or pix.isNull():
+                continue
+            tile = self._container.tile(i)
+            if tile is not None:
+                tile.set_preview_pixmap(pix)
 
     def _select(self, index: int) -> None:
         self._index = index
@@ -739,8 +887,15 @@ class SwitcherOverlay(QWidget):
                 return i
         return None
 
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt override
+        paint_styled_background(self)
+
     def hideEvent(self, event) -> None:  # noqa: N802 - Qt override
         self._hover_poll.stop()
+        if sys.platform == "darwin":
+            from ..platform.macos.glass import apply_glass
+
+            apply_glass(self, enabled=False)
         super().hideEvent(event)
 
     def _on_tile_hovered(self, index: int) -> None:
@@ -795,26 +950,43 @@ class SwitcherOverlay(QWidget):
             self._preview_label.hide()
             self._preview_label.clear()
 
-    def set_preview_loading(self) -> None:
-        """Blank the large preview while the selection's capture is in flight."""
+    def set_preview_loading(self, icon_path: str | None = None) -> None:
+        """Show the app icon while a never-captured selection loads."""
         if not self._previews_enabled:
             return
-        self._preview_label.setPixmap(QPixmap())
-        self._preview_label.setText("")
+        pix = None
+        if icon_path:
+            pix = _cached_scaled_icon(icon_path, max(48, round(96 * self._scale)))
+        if pix is not None and not pix.isNull():
+            self._preview_label.setPixmap(pix)
+            self._preview_label.setText("")
+        else:
+            self._preview_label.setPixmap(QPixmap())
+            self._preview_label.setText("")
         self._preview_label.show()
 
-    def set_preview(self, pixmap: QPixmap | None) -> None:
+    def set_preview(
+        self, pixmap: QPixmap | None, icon_path: str | None = None
+    ) -> None:
         if not self._previews_enabled:
             return
         if pixmap is None or pixmap.isNull():
-            self._preview_label.setPixmap(QPixmap())
-            self._preview_label.setText("No preview")
+            pix = None
+            if icon_path:
+                pix = _cached_scaled_icon(
+                    icon_path, max(48, round(96 * self._scale))
+                )
+            if pix is not None and not pix.isNull():
+                self._preview_label.setPixmap(pix)
+                self._preview_label.setText("")
+            else:
+                self._preview_label.setPixmap(QPixmap())
+                self._preview_label.setText("No preview")
         else:
-            scaled = pixmap.scaled(
-                self._preview_label.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation
-            )
+            size = self._preview_label.size()
+            scaled = _scaled_for_screen(pixmap, size.width(), size.height())
             self._preview_label.setText("")
-            self._preview_label.setPixmap(scaled)
+            self._preview_label.setPixmap(_rounded_pixmap(scaled))
         self._preview_label.show()
 
     # ---- navigation ----
@@ -850,17 +1022,7 @@ class SwitcherOverlay(QWidget):
 
     # ---- show / hide ----
 
-    def show_overlay(self) -> None:
-        # Collection behavior must be set before positioning/showing:
-        # flipping CanJoinAllSpaces on an already-positioned NSWindow makes
-        # AppKit snap it onto the current main screen, discarding the frame.
-        # The window *level* is applied after show() instead (Qt resets the
-        # level during show) -- see raise_to_overlay_level().
-        fullscreen = False
-        if sys.platform == "darwin":
-            from ..platform.macos.overlay import prepare_for_fullscreen
-
-            fullscreen = prepare_for_fullscreen(self)
+    def _recenter_overlay(self) -> None:
         current = self.screen() if hasattr(self, "screen") else None
         screen = target_screen(self._screen_preference, current, self._window_provider)
         if screen is not None:
@@ -885,6 +1047,19 @@ class SwitcherOverlay(QWidget):
             self.move(x, y)
         else:
             self.adjustSize()
+
+    def show_overlay(self) -> None:
+        # Collection behavior must be set before positioning/showing:
+        # flipping CanJoinAllSpaces on an already-positioned NSWindow makes
+        # AppKit snap it onto the current main screen, discarding the frame.
+        # The window *level* is applied after show() instead (Qt resets the
+        # level during show) -- see raise_to_overlay_level().
+        fullscreen = False
+        if sys.platform == "darwin":
+            from ..platform.macos.overlay import prepare_for_fullscreen
+
+            fullscreen = prepare_for_fullscreen(self)
+        self._recenter_overlay()
         # Disarm hover: the tile that renders under the cursor must not take
         # the selection until the user actually moves the mouse.
         self._disarm_hover()
@@ -925,10 +1100,10 @@ class SwitcherOverlay(QWidget):
             return
         from ..platform.macos.glass import apply_glass
 
-        active = apply_glass(self, enabled=self._glass_enabled, radius=14.0)
+        active = apply_glass(self, enabled=self._glass_enabled, radius=OVERLAY_RADIUS)
         if self._glass_enabled and not active:
-            self._glass_enabled = False
             self.set_overlay_palette(self._solid_overlay_palette)
+            self.set_glass_enabled(False)
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key_Escape:
@@ -959,6 +1134,7 @@ class SwitcherController(QObject):
         mode: str = "apps",
         config: Config | None = None,
         window_mru: WindowMRUTracker | None = None,
+        preview_service: PreviewService | None = None,
     ) -> None:
         super().__init__()
         self._wp = window_provider
@@ -975,21 +1151,19 @@ class SwitcherController(QObject):
         self.overlay.activate_window.connect(self._on_activate_window)
         self.overlay.close_window.connect(self._on_close_window)
         self.overlay.selection_changed.connect(self._update_preview)
-        # Previews are captured off the GUI thread so neither showing the
-        # overlay nor pressing Tab waits on a screenshot. Tile previews
-        # (window_previews theme) stream in after show; the single large
-        # preview (default theme) is fetched per selection and cached for
-        # the rest of the switcher session.
-        self._tile_loader = PreviewLoader()
-        self._tile_loader.preview_ready.connect(self._on_tile_preview)
+        # Previews live in the shared in-memory cache and are captured off
+        # the GUI thread.  Opening the overlay paints cached thumbnails on
+        # the first frame, then refreshes them in place.
+        self._previews = preview_service or PreviewService()
+        self._preview_cache = self._previews.cache
+        self._preview_cache.changed.connect(self._on_cached_preview)
+        self._previews.capture_failed.connect(self._on_capture_failed)
         self._tile_previews: dict[int, QPixmap] = {}
         self._tile_flush_timer = QTimer(self)
         self._tile_flush_timer.setSingleShot(True)
         self._tile_flush_timer.setInterval(30)
         self._tile_flush_timer.timeout.connect(self._flush_tile_previews)
-        self._selection_loader = PreviewLoader()
-        self._selection_loader.preview_ready.connect(self._on_selection_preview)
-        self._selection_previews: dict[int, QPixmap | None] = {}
+        self._requested_this_open: set[int] = set()
 
     # ---- build entries ----
 
@@ -1091,6 +1265,12 @@ class SwitcherController(QObject):
 
     def on_trigger(self, reverse: bool = False) -> None:
         self.triggered.emit()
+        try:
+            self._previews.sync_windows(
+                [w.window_id for w in self._wp.list_windows()]
+            )
+        except Exception:
+            pass
         show_previews = bool(self.config.switcher.show_previews) if self.config else False
         theme = self.config.switcher.theme if self.config else "default"
         expand = bool(self.config.switcher.expand_windows) if self.config else False
@@ -1142,8 +1322,8 @@ class SwitcherController(QObject):
             select_index = 0
 
         self._stop_previews()
-        self._tile_previews = {}
-        self._selection_previews = {}
+        self._requested_this_open = set()
+        self._tile_previews = self._preview_cache.snapshot()
         setter(entries, select_index=select_index, tile_previews=self._tile_previews)
 
         self._update_preview()
@@ -1182,8 +1362,6 @@ class SwitcherController(QObject):
     # ---- previews ----
 
     def _stop_previews(self) -> None:
-        self._tile_loader.cancel()
-        self._selection_loader.cancel()
         self._tile_flush_timer.stop()
 
     def _start_tile_previews(self, entries: list, select_index: int) -> None:
@@ -1195,27 +1373,49 @@ class SwitcherController(QObject):
             if wid is None or wid <= 0 or wid in ids:
                 continue
             ids.append(wid)
-        self._tile_loader.start(self._wp, ids)
-
-    def _on_tile_preview(self, gen: int, window_id: int, data: bytes | None) -> None:
-        if gen != self._tile_loader.generation or not data:
-            return
-        if not self.overlay.isVisible():
-            # Dismissed without going through on_commit/on_cancel (e.g. a
-            # tile click): stop capturing for an overlay nobody sees.
-            self._tile_loader.cancel()
-            return
-        pix = QPixmap()
-        pix.loadFromData(data)
-        if pix.isNull():
-            return
-        self._tile_previews[window_id] = pix
-        if not self._tile_flush_timer.isActive():
-            self._tile_flush_timer.start()
+        selected = None
+        if 0 <= select_index < len(entries):
+            selected = getattr(entries[select_index], "window_id", None)
+        for wid in ids:
+            self._requested_this_open.add(wid)
+        self._previews.request_foreground(self._wp, ids, selected_id=selected)
 
     def _flush_tile_previews(self) -> None:
         if self.overlay.isVisible():
+            self._tile_previews = self._preview_cache.snapshot()
             self.overlay.update_tile_previews(self._tile_previews)
+
+    def _on_cached_preview(self, window_id: int) -> None:
+        if not self.overlay.isVisible():
+            return
+        theme = self.config.switcher.theme if self.config else "default"
+        if theme == "window_previews":
+            if not self._tile_flush_timer.isActive():
+                self._tile_flush_timer.start()
+            return
+        entry = self.overlay.current_entry()
+        if getattr(entry, "window_id", None) != window_id:
+            return
+        pix = self._preview_cache.get(window_id)
+        if pix is not None:
+            self.overlay.set_preview(
+                pix, icon_path=getattr(entry, "icon_path", None)
+            )
+
+    def _on_capture_failed(self, window_id: int) -> None:
+        # Keep the old thumbnail if we had one; only a never-captured
+        # selection falls back to the app icon.
+        if not self.overlay.isVisible():
+            return
+        theme = self.config.switcher.theme if self.config else "default"
+        if theme != "default":
+            return
+        entry = self.overlay.current_entry()
+        if getattr(entry, "window_id", None) != window_id:
+            return
+        if self._preview_cache.get(window_id) is not None:
+            return
+        self.overlay.set_preview(None, icon_path=getattr(entry, "icon_path", None))
 
     def _update_preview(self) -> None:
         if not (self.config and self.config.switcher.show_previews):
@@ -1224,32 +1424,18 @@ class SwitcherController(QObject):
             return
         entry = self.overlay.current_entry()
         window_id = getattr(entry, "window_id", None)
-        if window_id is None:
-            self.overlay.set_preview(None)
+        icon_path = getattr(entry, "icon_path", None)
+        if window_id is None or window_id <= 0:
+            self.overlay.set_preview(None, icon_path=icon_path)
             return
-        if window_id in self._selection_previews:
-            self.overlay.set_preview(self._selection_previews[window_id])
-            return
-        self.overlay.set_preview_loading()
-        self._selection_loader.start(self._wp, [window_id])
-
-    def _on_selection_preview(
-        self, gen: int, window_id: int, data: bytes | None
-    ) -> None:
-        if gen != self._selection_loader.generation:
-            return
-        pix: QPixmap | None = None
-        if data:
-            pix = QPixmap()
-            pix.loadFromData(data)
-            if pix.isNull():
-                pix = None
-        self._selection_previews[window_id] = pix
-        if not self.overlay.isVisible():
-            return
-        entry = self.overlay.current_entry()
-        if getattr(entry, "window_id", None) == window_id:
-            self.overlay.set_preview(pix)
+        cached = self._preview_cache.get(window_id)
+        if cached is not None:
+            self.overlay.set_preview(cached, icon_path=icon_path)
+        else:
+            self.overlay.set_preview_loading(icon_path)
+        if window_id not in self._requested_this_open:
+            self._requested_this_open.add(window_id)
+            self._previews.request_foreground(self._wp, [window_id])
 
     # ---- activation ----
 
@@ -1279,4 +1465,5 @@ class SwitcherController(QObject):
         # close button). No MRU touch -- a closed window leaves no recency
         # to record, and the tracker filters stale ids against the live
         # window list on the next trigger.
+        self._previews.discard_window(window_id)
         self._wp.close_window(window_id)

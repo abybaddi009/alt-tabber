@@ -88,6 +88,23 @@ def screen_recording_trusted() -> bool:
         return False
 
 
+def screen_is_locked() -> bool:
+    """True when the login session's screen is locked.
+
+    Read-only query (no prompt).  Returns False when the session dictionary
+    or key is unavailable.
+    """
+    try:
+        from Quartz import CGSessionCopyCurrentDictionary  # type: ignore
+
+        session = CGSessionCopyCurrentDictionary()
+        if not session:
+            return False
+        return bool(session.get("CGSSessionScreenIsLocked", False))
+    except Exception:
+        return False
+
+
 def prompt_screen_recording() -> bool:
     """Trigger the system Screen Recording prompt (non-blocking).
 

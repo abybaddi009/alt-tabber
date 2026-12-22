@@ -146,6 +146,31 @@ def test_window_change_touches_window_mru(qapp):
     assert mru.touched == ["com.safari"]  # bundle unchanged -> not re-touched
 
 
+def test_window_change_reports_focus_callback(qapp):
+    from alttabber.core.focus import FocusMonitor
+
+    wp = _FakeWindowProvider()
+    wmru = _RecordingWindowMRU()
+    seen: list[int] = []
+    mon = FocusMonitor(
+        wp,
+        _RecordingMRU(),
+        wmru,
+        should_skip=lambda: False,
+        interval_ms=1500,
+        on_window_focus=seen.append,
+    )
+    wp.frontmost_wid = 101
+    mon.poll()
+    mon.poll()  # unchanged
+    wp.frontmost_wid = 202
+    mon.poll()
+    wp.frontmost_wid = None
+    mon.poll()
+    assert seen == [101, 202]
+    assert wmru.touched == [101, 202]
+
+
 def test_bundle_change_touches_app_mru(qapp):
     mon, wp, mru, wmru, _ = _make_monitor()
     wp.frontmost_wid = 101

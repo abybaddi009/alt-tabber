@@ -54,6 +54,7 @@ class FocusMonitor(QObject):
         wmru: WindowMRUTracker,
         should_skip: Callable[[], bool] | None = None,
         interval_ms: int = 1500,
+        on_window_focus: Callable[[int], None] | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -61,6 +62,7 @@ class FocusMonitor(QObject):
         self._mru = mru
         self._wmru = wmru
         self._should_skip = should_skip or (lambda: False)
+        self._on_window_focus = on_window_focus
         self._last_window_id: int | None = None
         self._last_bundle_id: str | None = None
         self._timer = QTimer(self)
@@ -95,6 +97,11 @@ class FocusMonitor(QObject):
             self._last_window_id = wid
             if wid is not None:
                 self._wmru.touch(wid)
+                if self._on_window_focus is not None:
+                    try:
+                        self._on_window_focus(wid)
+                    except Exception:
+                        pass
         if bid != self._last_bundle_id:
             self._last_bundle_id = bid
             if bid is not None:

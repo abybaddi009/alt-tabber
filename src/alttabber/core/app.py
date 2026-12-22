@@ -11,6 +11,7 @@ from PySide6.QtWidgets import QApplication, QDialog, QLabel, QPushButton, QVBoxL
 
 from .config import Config, ConfigError, load_config
 from .mru import MRUTracker, WindowMRUTracker
+from .theme import apply_app_appearance
 from .tray import TrayController
 
 
@@ -49,6 +50,7 @@ class AltTabberApp(QObject):
         super().__init__()
         self.qt_app = qt_app
         self.config: Config = load_config()
+        apply_app_appearance(self.config)
         self._tray: TrayController | None = None
         self._palette: PaletteWindow | None = None
         self._window_provider = None
@@ -59,6 +61,7 @@ class AltTabberApp(QObject):
         self._app_switcher: SwitcherController | None = None
         self._window_switcher: SwitcherController | None = None
         self._focus_monitor = None
+        self._previews = None
         self._providers_ready = False
         self._control = None
         self._control_pending = None
@@ -198,6 +201,11 @@ class AltTabberApp(QObject):
             except Exception:
                 pass
             self._focus_monitor = None
+        if self._previews is not None:
+            try:
+                self._previews.cancel()
+            except Exception:
+                pass
         if self._hotkey_provider is not None:
             try:
                 self._hotkey_provider.stop()
@@ -219,10 +227,18 @@ class AltTabberApp(QObject):
 
     def _build_palette(self) -> None:
         from .palette import PaletteWindow
+        from .previews import PreviewService
 
         from .engine import ProviderUnavailable, build_providers
 
-        self._palette = PaletteWindow(self.config)
+        self._previews = PreviewService(
+            enabled=lambda: bool(
+                self.config.palette.overview_enabled
+                or self.config.switcher.show_previews
+            ),
+            permitted=self._previews_permitted,
+        )
+        self._palette = PaletteWindow(self.config, preview_service=self._previews)
         self._palette.selection_made.connect(self._on_palette_selection)
         self._palette.dismissed.connect(self._on_palette_dismissed)
 
@@ -269,6 +285,7 @@ class AltTabberApp(QObject):
         self._app_switcher = SwitcherController(
             self._window_provider, self._app_provider, self._mru,
             mode="apps", config=self.config, window_mru=self._wmru,
+            preview_service=self._previews,
         )
         self._app_switcher.triggered.connect(self._palette.hide_palette)
         self._hotkey_provider.register_switcher(
@@ -280,6 +297,7 @@ class AltTabberApp(QObject):
         self._window_switcher = SwitcherController(
             self._window_provider, self._app_provider, self._mru,
             mode="windows", config=self.config, window_mru=self._wmru,
+            preview_service=self._previews,
         )
         self._window_switcher.triggered.connect(self._palette.hide_palette)
         self._hotkey_provider.register_switcher(
@@ -298,6 +316,9 @@ class AltTabberApp(QObject):
             if self._tray is not None:
                 self._tray.show_message("Alt-Tabber", f"Hotkeys unavailable: {exc}")
         self._ensure_focus_monitor()
+        self._previews.capture_at_launch(
+            self._window_provider, order=self._wmru.order
+        )
 
     @Slot()
     def _show_palette(self) -> None:
@@ -408,11 +429,24 @@ class AltTabberApp(QObject):
                 self._mru,
                 self._wmru,
                 should_skip=self._overlays_visible,
+                on_window_focus=self._on_window_focus,
             )
             self._focus_monitor.start()
         elif not self.config.monitor_focus and self._focus_monitor is not None:
             self._focus_monitor.stop()
             self._focus_monitor = None
+
+    def _previews_permitted(self) -> bool:
+        if self._window_provider is None:
+            return False
+        try:
+            return bool(self._window_provider.previews_permitted())
+        except Exception:
+            return False
+
+    def _on_window_focus(self, window_id: int) -> None:
+        if self._previews is not None and self._window_provider is not None:
+            self._previews.request_background(self._window_provider, window_id)
 
     @Slot(int)
     def _on_activate_window(self, window_id: int) -> None:
@@ -473,6 +507,7 @@ class AltTabberApp(QObject):
                     "Alt-Tabber", f"Config reload failed: {exc}"
                 )
             return
+        apply_app_appearance(self.config)
         if self._hotkey_provider is not None and self._palette is not None:
             if self.config.hotkeys.launcher != old_launch:
                 try:

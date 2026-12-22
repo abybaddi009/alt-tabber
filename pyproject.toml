@@ -36,6 +36,9 @@ testpaths = ["tests"]
 pythonpath = ["src"]
 
 [dependency-groups]
+build = [
+    "pyinstaller>=6.0",
+]
 test = ["pytest>=8"]
 
 [tool.uv]

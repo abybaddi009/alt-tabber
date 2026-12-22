@@ -6,6 +6,9 @@ forward) and AXUIElement (raise a specific window when possible).
 
 from __future__ import annotations
 
+import threading
+import time
+
 from ...backends.base import WindowInfo, WindowProvider
 
 # ScreenCaptureKit thumbnail capture tunables.
@@ -13,8 +16,38 @@ _SCK_CAPTURE_TIMEOUT_S = 0.3  # hard per-window cap on a synchronous capture
 _SCK_CONTENT_TIMEOUT_S = 1.0  # cap on the shareable-content lookup
 _SCK_CACHE_TTL_S = 1.0  # how long SCWindow objects are reused
 _PREVIEW_LONG_EDGE_PX = 480
-_SCK_SUSPEND_S = 5.0  # back-off after a timeout (see _capture_preview_sck)
-_SCK_STATE: dict = {"suspend_until": 0.0, "last_error": None, "checked": None}
+_SCK_SUSPEND_S = 5.0  # back-off when capture as a whole is failing
+_SCK_FAILURE_THRESHOLD = 3  # consecutive failures before suspending SCK
+_SCK_STATE: dict = {
+    "suspend_until": 0.0,
+    "last_error": None,
+    "checked": None,
+    "consecutive_failures": 0,
+}
+_SCK_STATE_LOCK = threading.Lock()
+
+
+def _sck_suspended() -> bool:
+    with _SCK_STATE_LOCK:
+        return time.monotonic() < _SCK_STATE["suspend_until"]
+
+
+def _sck_record_success() -> None:
+    with _SCK_STATE_LOCK:
+        _SCK_STATE["consecutive_failures"] = 0
+
+
+def _sck_record_failure(reason: str | None) -> None:
+    """Count one failed capture; suspend SCK only when failures pile up.
+
+    A single slow window must not blank every other window for five seconds
+    -- only repeated failures (capture as a whole broken) trip the breaker.
+    """
+    with _SCK_STATE_LOCK:
+        _SCK_STATE["last_error"] = reason
+        _SCK_STATE["consecutive_failures"] += 1
+        if _SCK_STATE["consecutive_failures"] >= _SCK_FAILURE_THRESHOLD:
+            _SCK_STATE["suspend_until"] = time.monotonic() + _SCK_SUSPEND_S
 
 
 def _describe_error(err) -> str | None:
@@ -133,6 +166,56 @@ def _import_cocoa():
     return NSRunningApplication, NSWorkspace
 
 
+def _cgimage_to_qimage(image) -> object | None:
+    """Convert a CGImage to a QImage without an intermediate PNG encode.
+
+    Draws into a BGRA premultiplied bitmap context (public CoreGraphics
+    APIs) and copies the pixels into a QImage.  Safe on worker threads
+    (QImage, unlike QPixmap, is reentrant).
+    """
+    try:
+        from Quartz import (  # type: ignore
+            CGBitmapContextCreate,
+            CGColorSpaceCreateDeviceRGB,
+            CGContextDrawImage,
+            CGImageGetHeight,
+            CGImageGetWidth,
+            CGRectMake,
+            kCGImageAlphaPremultipliedFirst,
+            kCGBitmapByteOrder32Little,
+        )
+        from PySide6.QtGui import QImage
+
+        width = int(CGImageGetWidth(image))
+        height = int(CGImageGetHeight(image))
+        if width < 1 or height < 1:
+            return None
+        buf = bytearray(width * height * 4)
+        space = CGColorSpaceCreateDeviceRGB()
+        ctx = CGBitmapContextCreate(
+            buf,
+            width,
+            height,
+            8,
+            width * 4,
+            space,
+            kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little,
+        )
+        if ctx is None:
+            return None
+        CGContextDrawImage(ctx, CGRectMake(0, 0, width, height), image)
+        result = QImage(
+            bytes(buf),
+            width,
+            height,
+            width * 4,
+            QImage.Format.Format_ARGB32_Premultiplied,
+        ).copy()
+        return None if result.isNull() else result
+    except Exception:
+        return None
+
+
 class MacWindowProvider(WindowProvider):
     def __init__(self) -> None:
         # Strong-reference cache of AXUIElement window refs keyed by the
@@ -142,6 +225,14 @@ class MacWindowProvider(WindowProvider):
         self._ax_counter = 0
         self._windows_cache: list[WindowInfo] | None = None
         self._windows_cache_at: float = 0.0
+        # Launch-time preview warmup enumerates windows on a worker thread;
+        # serialize provider cache/AX-ref mutations so it cannot race GUI
+        # enumeration or activation lookups.
+        self._list_lock = threading.RLock()
+        # Serialize the SCShareableContent lookup (shared by concurrent
+        # capture workers) while leaving the actual screenshot captures
+        # free to run two at a time.
+        self._sck_lock = threading.Lock()
         # Lower-cased title substrings to hide (from Config.excluded_window_titles,
         # set by the app on load/reload). A window is dropped if its title
         # contains any of these -- see _apply_exclusions().
@@ -173,6 +264,10 @@ class MacWindowProvider(WindowProvider):
     _WINDOWS_CACHE_TTL = 0.25
 
     def list_windows(self) -> list[WindowInfo]:
+        with self._list_lock:
+            return self._list_windows()
+
+    def _list_windows(self) -> list[WindowInfo]:
         """Enumerate windows of every regular (Dock-visible) running app via AX.
 
         CGWindowListCopyWindowInfo only reports windows the compositor is
@@ -478,18 +573,19 @@ class MacWindowProvider(WindowProvider):
         refs; they fall back to the pid/title raise path). Falls back to
         filtering ``list_windows`` when both are unavailable.
         """
-        pid = self._pid_for_bundle(bundle_id)
-        if pid is None:
-            return [w for w in self.list_windows() if w.bundle_id == bundle_id]
-        NSRunningApplication, _ = _import_cocoa()
-        app = NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
-        name = str(app.localizedName()) if app and app.localizedName() else (bundle_id or "App")
-        wins = self._ax_windows(pid, app_name=name, bundle_id=bundle_id)
-        wins = wins + self._cg_supplement(wins, {pid: (name, bundle_id)})
-        wins = self._apply_exclusions(wins)
-        if not wins:
-            return [w for w in self.list_windows() if w.bundle_id == bundle_id]
-        return wins
+        with self._list_lock:
+            pid = self._pid_for_bundle(bundle_id)
+            if pid is None:
+                return [w for w in self.list_windows() if w.bundle_id == bundle_id]
+            NSRunningApplication, _ = _import_cocoa()
+            app = NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
+            name = str(app.localizedName()) if app and app.localizedName() else (bundle_id or "App")
+            wins = self._ax_windows(pid, app_name=name, bundle_id=bundle_id)
+            wins = wins + self._cg_supplement(wins, {pid: (name, bundle_id)})
+            wins = self._apply_exclusions(wins)
+            if not wins:
+                return [w for w in self.list_windows() if w.bundle_id == bundle_id]
+            return wins
 
     def _pid_for_bundle(self, bundle_id: str) -> int | None:
         try:
@@ -566,7 +662,16 @@ class MacWindowProvider(WindowProvider):
             )
         return out
 
-    def capture_preview(self, window_id: int) -> bytes | None:
+    def previews_permitted(self) -> bool:
+        """Screen Recording granted and the screen is not locked (no prompt)."""
+        try:
+            from .accessibility import screen_is_locked, screen_recording_trusted
+
+            return bool(screen_recording_trusted()) and not screen_is_locked()
+        except Exception:
+            return False
+
+    def capture_preview(self, window_id: int):
         # Negative ids are synthetic (AX-only, no resolvable CGWindowID --
         # e.g. a minimized window); there's no compositor surface to grab.
         if window_id <= 0:
@@ -591,51 +696,45 @@ class MacWindowProvider(WindowProvider):
 
     def _sck_windows(self) -> dict | None:
         """SCWindow objects keyed by windowID, cached for _SCK_CACHE_TTL_S."""
-        import threading
-        import time
+        with self._sck_lock:
+            now = time.monotonic()
+            cache = getattr(self, "_sck_cache", None)
+            if cache is not None and now - cache[0] < _SCK_CACHE_TTL_S:
+                return cache[1]
+            import ScreenCaptureKit as SCK  # type: ignore
 
-        now = time.monotonic()
-        cache = self.__dict__.get("_sck_cache")
-        if cache is not None and now - cache[0] < _SCK_CACHE_TTL_S:
-            return cache[1]
-        import ScreenCaptureKit as SCK  # type: ignore
+            done = threading.Event()
+            box: dict = {}
 
-        done = threading.Event()
-        box: dict = {}
+            def handler(content, error):
+                box["content"] = content
+                box["error"] = error
+                done.set()
 
-        def handler(content, error):
-            box["content"] = content
-            box["error"] = error
-            done.set()
+            SCK.SCShareableContent.getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler_(
+                False, False, handler
+            )
+            if not done.wait(_SCK_CONTENT_TIMEOUT_S) or box.get("content") is None:
+                with _SCK_STATE_LOCK:
+                    _SCK_STATE["last_error"] = (
+                        _describe_error(box.get("error")) or "content timeout"
+                    )
+                return None
+            windows = {int(w.windowID()): w for w in box["content"].windows()}
+            self._sck_cache = (now, windows)
+            return windows
 
-        SCK.SCShareableContent.getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler_(
-            False, False, handler
-        )
-        if not done.wait(_SCK_CONTENT_TIMEOUT_S) or box.get("content") is None:
-            _SCK_STATE["last_error"] = _describe_error(box.get("error")) or "timeout"
-            return None
-        windows = {int(w.windowID()): w for w in box["content"].windows()}
-        self._sck_cache = (now, windows)
-        return windows
-
-    def _capture_preview_sck(self, window_id: int) -> bytes | None:
-        import threading
-        import time
-
-        # Circuit breaker: after a timeout, skip SCK briefly so a show with
-        # many windows costs one timeout, not one per window.
-        if time.monotonic() < _SCK_STATE["suspend_until"]:
+    def _capture_preview_sck(self, window_id: int):
+        # Circuit breaker: only suspend SCK when capture as a whole is
+        # failing (repeated failures), not after one slow window.
+        if _sck_suspended():
             return None
         try:
             import ScreenCaptureKit as SCK  # type: ignore
-            from AppKit import (  # type: ignore
-                NSBitmapImageRep,
-                NSBitmapImageFileTypePNG,
-            )
 
             windows = self._sck_windows()
             if windows is None:
-                _SCK_STATE["suspend_until"] = time.monotonic() + _SCK_SUSPEND_S
+                _sck_record_failure("content lookup failed")
                 return None
             scwin = windows.get(window_id)
             if scwin is None:
@@ -663,23 +762,25 @@ class MacWindowProvider(WindowProvider):
                 flt, cfg, handler
             )
             if not done.wait(_SCK_CAPTURE_TIMEOUT_S):
-                _SCK_STATE["last_error"] = "capture timeout"
-                _SCK_STATE["suspend_until"] = time.monotonic() + _SCK_SUSPEND_S
+                _sck_record_failure("capture timeout")
                 return None
             image = box.get("image")
             if image is None:
-                _SCK_STATE["last_error"] = _describe_error(box.get("error"))
+                _sck_record_failure(_describe_error(box.get("error")))
                 return None
-            rep = NSBitmapImageRep.alloc().initWithCGImage_(image)
-            data = rep.representationUsingType_properties_(NSBitmapImageFileTypePNG, None)
-            return bytes(data) if data is not None else None
+            result = _cgimage_to_qimage(image)
+            if result is None:
+                _sck_record_failure("image conversion failed")
+                return None
+            _sck_record_success()
+            return result
         except Exception as exc:
-            _SCK_STATE["last_error"] = repr(exc)
+            _sck_record_failure(repr(exc))
             return None
 
     # -- Legacy CoreGraphics path (macOS < 14 or SCK unavailable) ----------
 
-    def _capture_preview_cg(self, window_id: int) -> bytes | None:
+    def _capture_preview_cg(self, window_id: int):
         try:
             from Quartz import (  # type: ignore
                 CGWindowListCreateImage,
@@ -687,10 +788,6 @@ class MacWindowProvider(WindowProvider):
                 kCGWindowListOptionIncludingWindow,
                 kCGWindowImageBoundsIgnoreFraming,
                 kCGWindowImageNominalResolution,
-            )
-            from AppKit import (  # type: ignore
-                NSBitmapImageRep,
-                NSBitmapImageFileTypePNG,
             )
         except ImportError:
             return None
@@ -703,11 +800,7 @@ class MacWindowProvider(WindowProvider):
             )
             if image is None:
                 return None
-            rep = NSBitmapImageRep.alloc().initWithCGImage_(image)
-            data = rep.representationUsingType_properties_(NSBitmapImageFileTypePNG, None)
-            if data is None:
-                return None
-            return bytes(data)
+            return _cgimage_to_qimage(image)
         except Exception:
             return None
 

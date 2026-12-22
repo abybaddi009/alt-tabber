@@ -9,6 +9,10 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from PySide6.QtGui import QImage
 
 
 @dataclass
@@ -87,8 +91,21 @@ class WindowProvider(ABC):
                 out.append(w)
         return out
 
-    def capture_preview(self, window_id: int) -> bytes | None:
-        """Return a PNG-encoded thumbnail of a window, or None if unavailable.
+    def previews_permitted(self) -> bool:
+        """True if this process may capture previews right now.
+
+        Concrete backends should override to check OS permission and lock
+        state without prompting the user.  The default permits capture.
+        """
+        return True
+
+    def capture_preview(self, window_id: int) -> "bytes | QImage | None":
+        """Return a thumbnail of a window, or None if unavailable.
+
+        Backends may return either encoded image bytes (e.g. PNG from
+        Hyprland's ``grim``) or a ready ``QImage`` (macOS ScreenCaptureKit
+        avoids the PNG round trip).  The preview loader normalises both off
+        the GUI thread.
 
         Default implementation has no way to render a thumbnail; backends
         with a screen-capture API (e.g. CGWindowListCreateImage on macOS)

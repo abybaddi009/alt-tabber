@@ -18,9 +18,13 @@ windows_first = true
 # Explicit file always wins; see examples/quickshell-palette.toml.
 # Supports ~ expansion and pywal/wallust JSON.
 palette_file = ""
-# "solid" (default) or "glass" (macOS native NSVisualEffectView vibrancy
-# behind a translucent tint; falls back to solid elsewhere/Reduce Transparency).
-material = "solid"
+# "solid" or "glass" (default on macOS; native NSGlassEffectView Liquid Glass
+# on macOS 26+, NSVisualEffectView fallback, behind a Light/Dark-adaptive
+# translucent tint; falls back to solid elsewhere/Reduce Transparency).
+material = "glass"
+# "system" (follow macOS Light/Dark; dark overlays elsewhere), "light" or
+# "dark". Palette files keep their own colors.
+appearance = "system"
 # Automatic Hyprland/desktop palette matching:
 # "auto" = newest valid shell/wallpaper palette (Quickshell, matugen, wallust,
 # pywal), then Hyprland active border accent; "hyprland" = accent only;

@@ -1,15 +1,26 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+import re
+from pathlib import Path
+
+ROOT = Path(SPECPATH)
+ASSET_DIR = ROOT / "src" / "alttabber" / "assets"
+_version_match = re.search(
+    r'__version__\s*=\s*"([^"]+)"',
+    (ROOT / "src" / "alttabber" / "__init__.py").read_text(encoding="utf-8"),
+)
+VERSION = _version_match.group(1) if _version_match else "0.0.0"
+ASSETS = [
+    (str(path), "alttabber/assets")
+    for path in sorted(ASSET_DIR.iterdir())
+    if path.is_file()
+]
 
 a = Analysis(
-    ['src/alttabber/__main__.py'],
-    pathex=[],
+    [str(ROOT / 'packaging' / 'entry.py')],
+    pathex=[str(ROOT / 'src')],
     binaries=[],
-    datas=[
-        ('src/alttabber/assets/logo.png', 'alttabber/assets'),
-        ('src/alttabber/assets/default.png', 'alttabber/assets'),
-        ('src/alttabber/assets/thumbnails.png', 'alttabber/assets'),
-    ],
+    datas=ASSETS,
     hiddenimports=['ScreenCaptureKit'],
     hookspath=[],
     hooksconfig={},
@@ -29,7 +40,7 @@ exe = EXE(
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
+    upx=False,
     console=False,
     disable_windowed_traceback=False,
     argv_emulation=False,
@@ -43,13 +54,21 @@ coll = COLLECT(
     a.binaries,
     a.datas,
     strip=False,
-    upx=True,
+    upx=False,
     upx_exclude=[],
     name='AltTabber',
 )
 app = BUNDLE(
     coll,
-    name='AltTabber.app',
+    name='Alt-Tabber.app',
     icon='assets/logo.icns',
     bundle_identifier='dev.baddi.abhishek.AltTabber',
+    info_plist={
+        'CFBundleDisplayName': 'Alt-Tabber',
+        'CFBundleName': 'Alt-Tabber',
+        'CFBundleShortVersionString': VERSION,
+        'CFBundleVersion': VERSION,
+        'LSUIElement': True,
+        'NSHighResolutionCapable': True,
+    },
 )

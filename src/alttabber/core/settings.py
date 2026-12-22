@@ -58,6 +58,12 @@ _SCREEN_PREFERENCES = [
 ]
 
 # (config value, display label) -- keep in sync with UI_SIZES in config.py.
+_APPEARANCES = [
+    ("system", "Follow system"),
+    ("light", "Light"),
+    ("dark", "Dark"),
+]
+
 _UI_SIZES = [
     ("small", "Small"),
     ("medium", "Medium"),
@@ -274,7 +280,7 @@ class _SegmentedControl(QWidget):
                 "font-size:12px;"
                 "min-width:60px;"
                 "}"
-                f"QPushButton:checked{{background:{tokens.accent};color:#ffffff;border-color:{tokens.accent};}}"
+                f"QPushButton:checked{{background:{tokens.accent};color:{tokens.accent_text};border-color:{tokens.accent};}}"
                 "QPushButton:hover:!checked{background:" + tokens.hover + ";}"
             )
             if value == current:
@@ -582,6 +588,11 @@ class SettingsDialog(QDialog):
         self._ui_size = _SegmentedControl(_UI_SIZES, config.ui_size)
         general.add_row("UI size", self._ui_size)
 
+        self._appearance = _SegmentedControl(
+            _APPEARANCES, config.theme.appearance
+        )
+        general.add_row("Appearance", self._appearance)
+
         self._max_results = QSpinBox()
         self._max_results.setRange(1, 100)
         self._max_results.setValue(config.palette.max_results)
@@ -782,7 +793,7 @@ class SettingsDialog(QDialog):
             }}
             #sidebar::item:selected {{
                 background: {tokens.accent};
-                color: #ffffff;
+                color: {tokens.accent_text};
             }}
             #sidebar::item:hover:!selected {{
                 background: {tokens.hover};
@@ -851,6 +862,7 @@ class SettingsDialog(QDialog):
             cfg.theme.source = self._palette_source.currentData() or "auto"
         cfg.screen_preference = self._screen_preference.currentData()
         cfg.ui_size = self._ui_size.value() or "small"
+        cfg.theme.appearance = self._appearance.value() or "system"
         cfg.excluded_window_titles = [
             ln.strip()
             for ln in self._excluded_titles.toPlainText().splitlines()

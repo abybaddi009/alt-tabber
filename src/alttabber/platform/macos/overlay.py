@@ -115,9 +115,17 @@ def _frontmost_app_is_fullscreen() -> bool:
 def _ns_window(widget):
     """Return the NSWindow backing ``widget``, or None if unavailable."""
     try:
+        from PySide6.QtGui import QGuiApplication  # type: ignore
+
+        app = QGuiApplication.instance()
+        if app is not None and app.platformName() != "cocoa":
+            return None
         import objc  # type: ignore
 
-        ns_view = objc.objc_object(c_void_p=int(widget.winId()))
+        wid = int(widget.winId())
+        if wid <= 0:
+            return None
+        ns_view = objc.objc_object(c_void_p=wid)
         return ns_view.window()
     except Exception as e:
         _dbg(f"_ns_window: exception {e!r}")

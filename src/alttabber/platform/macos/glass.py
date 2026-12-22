@@ -1,10 +1,13 @@
-"""Native macOS glass (NSVisualEffectView) support for overlay windows.
+"""Native macOS glass support for overlay windows.
 
-Qt's ``WA_TranslucentBackground`` only clears the window; real vibrancy needs
-an ``NSVisualEffectView`` in the AppKit hierarchy. This module wraps the
-window's existing Qt content view in a container so the effect view sits
-behind Qt's rendering instead of covering it, and clips the container to the
-overlay's rounded corners.
+Qt's ``WA_TranslucentBackground`` only clears the window; real glass needs a
+native AppKit view. On macOS 26+ this uses ``NSGlassEffectView`` (Liquid
+Glass) in its Regular style, which adapts to the backdrop per pixel so text
+stays legible over mixed content; Clear does not and needs a heavy tint. On
+older macOS it falls back to ``NSVisualEffectView`` with the
+appearance-adaptive ``Popover`` material. Both are inserted as siblings below
+Qt's content view rather than replacing ``NSWindow.contentView``: Qt keeps
+managing the window's geometry and resizes normally.
 
 All AppKit access is lazy and guarded by ``sys.platform`` so importing this
 module on Linux/Windows is harmless. Every failure returns ``False``; callers
@@ -21,9 +24,10 @@ from .overlay import _ns_window
 # AppKit enum fallbacks (macOS 10.14+); named constants are preferred below.
 _NS_VIEW_WIDTH_SIZABLE = 2
 _NS_VIEW_HEIGHT_SIZABLE = 16
-_NS_VISUAL_EFFECT_MATERIAL_HUD_WINDOW = 13
+_NS_VISUAL_EFFECT_MATERIAL_POPOVER = 6
 _NS_VISUAL_EFFECT_BLENDING_MODE_BEHIND_WINDOW = 0
 _NS_VISUAL_EFFECT_STATE_ACTIVE = 0
+_NS_GLASS_EFFECT_VIEW_STYLE_REGULAR = 0
 
 
 def _dbg(message: str) -> None:
@@ -31,14 +35,44 @@ def _dbg(message: str) -> None:
         print(f"[alttabber macos glass] {message}", file=sys.stderr, flush=True)
 
 
+def _liquid_glass_class():
+    """Return AppKit's NSGlassEffectView class when usable, else None."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        import AppKit  # type: ignore
+
+        cls = getattr(AppKit, "NSGlassEffectView", None)
+        if cls is None:
+            return None
+        resolver = getattr(AppKit, "NSClassFromString", None)
+        if resolver is not None:
+            try:
+                if resolver("NSGlassEffectView") is None:
+                    return None
+            except Exception:
+                pass
+        return cls
+    except Exception:
+        return None
+
+
+def liquid_glass_available() -> bool:
+    """True on macOS 26+ when AppKit exposes NSGlassEffectView."""
+    return _liquid_glass_class() is not None
+
+
 def glass_available() -> bool:
-    """True on macOS when AppKit exposes NSVisualEffectView."""
+    """True on macOS when AppKit exposes a native glass/effect view."""
     if sys.platform != "darwin":
         return False
     try:
         import AppKit  # type: ignore
 
-        return hasattr(AppKit, "NSVisualEffectView")
+        return bool(
+            _liquid_glass_class() is not None
+            or getattr(AppKit, "NSVisualEffectView", None) is not None
+        )
     except Exception:
         return False
 
@@ -59,11 +93,23 @@ def reduce_transparency() -> bool:
     return False
 
 
+def _has_native_cocoa_window() -> bool:
+    """True unless Qt is using a non-native platform plugin (e.g. offscreen)."""
+    try:
+        from PySide6.QtGui import QGuiApplication  # type: ignore
+
+        app = QGuiApplication.instance()
+        return app is None or app.platformName() == "cocoa"
+    except Exception:
+        return True
+
+
 def should_enable(material: str) -> bool:
     """Whether overlays should render with native glass for ``material``."""
     return (
         material == "glass"
         and glass_available()
+        and _has_native_cocoa_window()
         and not reduce_transparency()
     )
 
@@ -84,29 +130,19 @@ def _remove_glass(widget) -> None:
     if not isinstance(state, dict):
         return
     try:
-        import AppKit  # type: ignore
-
         window = state.get("window")
+        container = state.get("container")
         effect = state.get("effect")
-        old_content = state.get("old_content")
-        if effect is not None:
+        if container is not None:
+            try:
+                container.removeFromSuperview()
+            except Exception:
+                pass
+        if effect is not None and effect is not container:
             try:
                 effect.removeFromSuperview()
             except Exception:
                 pass
-        if window is not None and old_content is not None:
-            try:
-                old_content.removeFromSuperview()
-            except Exception:
-                pass
-            try:
-                old_content.setAutoresizingMask_(
-                    getattr(AppKit, "NSViewWidthSizable", _NS_VIEW_WIDTH_SIZABLE)
-                    | getattr(AppKit, "NSViewHeightSizable", _NS_VIEW_HEIGHT_SIZABLE)
-                )
-                window.setContentView_(old_content)
-            except Exception as exc:
-                _dbg(f"restore content view: {exc!r}")
         if window is not None:
             try:
                 prev_opaque = state.get("prev_opaque")
@@ -115,6 +151,10 @@ def _remove_glass(widget) -> None:
                 prev_bg = state.get("prev_bg")
                 if prev_bg is not None:
                     window.setBackgroundColor_(prev_bg)
+                if hasattr(window, "setHasShadow_"):
+                    window.setHasShadow_(True)
+                if hasattr(window, "invalidateShadow"):
+                    window.invalidateShadow()
             except Exception as exc:
                 _dbg(f"restore window background: {exc!r}")
     except Exception as exc:
@@ -126,12 +166,17 @@ def _remove_glass(widget) -> None:
             pass
 
 
-def apply_glass(widget, enabled: bool, *, radius: float = 16.0) -> bool:
+def apply_glass(
+    widget, enabled: bool, *, radius: float = 16.0, shadow: bool = True
+) -> bool:
     """Install/refresh or remove native glass on ``widget``'s NSWindow.
 
     Returns ``True`` only when native glass is active after the call. Callers
     must use solid styling whenever this returns ``False`` (including when
     glass was requested but the platform/accessibility settings disallow it).
+
+    Pass ``shadow=False`` for very large windows: macOS outlines those with a
+    coarse shadow shape that shows as jagged lines outside the rounded corners.
     """
     if sys.platform != "darwin":
         return False
@@ -149,12 +194,31 @@ def apply_glass(widget, enabled: bool, *, radius: float = 16.0) -> bool:
 
         state = getattr(widget, "_alttabber_glass_state", None)
         if isinstance(state, dict) and state.get("window") is ns_window:
+            container = state.get("container")
             try:
-                current = ns_window.contentView()
+                attached = (
+                    container is not None
+                    and container.superview() is not None
+                    and ns_window.contentView() is state.get("old_content")
+                )
             except Exception:
-                current = None
-            if current is state.get("container"):
-                _set_corner_radius(current, radius)
+                attached = False
+            if attached:
+                if state.get("kind") == "liquid":
+                    try:
+                        container.setCornerRadius_(float(max(0.0, radius)))
+                        container.setStyle_(
+                            getattr(
+                                AppKit,
+                                "NSGlassEffectViewStyleRegular",
+                                _NS_GLASS_EFFECT_VIEW_STYLE_REGULAR,
+                            )
+                        )
+                    except Exception as exc:
+                        _dbg(f"refresh liquid glass: {exc!r}")
+                    _set_corner_radius(container, radius)
+                else:
+                    _set_corner_radius(container, radius)
                 ns_window.setOpaque_(False)
                 ns_window.setBackgroundColor_(AppKit.NSColor.clearColor())
                 return True
@@ -164,6 +228,9 @@ def apply_glass(widget, enabled: bool, *, radius: float = 16.0) -> bool:
         old_content = ns_window.contentView()
         if old_content is None:
             return False
+        host = old_content.superview()
+        if host is None:
+            return False
 
         width_sizable = getattr(
             AppKit, "NSViewWidthSizable", _NS_VIEW_WIDTH_SIZABLE
@@ -171,36 +238,7 @@ def apply_glass(widget, enabled: bool, *, radius: float = 16.0) -> bool:
         height_sizable = getattr(
             AppKit, "NSViewHeightSizable", _NS_VIEW_HEIGHT_SIZABLE
         )
-        container = AppKit.NSView.alloc().initWithFrame_(old_content.frame())
-        container.setAutoresizingMask_(width_sizable | height_sizable)
-        _set_corner_radius(container, radius)
-
-        effect = AppKit.NSVisualEffectView.alloc().initWithFrame_(
-            container.bounds()
-        )
-        effect.setAutoresizingMask_(width_sizable | height_sizable)
-        effect.setMaterial_(
-            getattr(
-                AppKit,
-                "NSVisualEffectMaterialHUDWindow",
-                _NS_VISUAL_EFFECT_MATERIAL_HUD_WINDOW,
-            )
-        )
-        effect.setBlendingMode_(
-            getattr(
-                AppKit,
-                "NSVisualEffectBlendingModeBehindWindow",
-                _NS_VISUAL_EFFECT_BLENDING_MODE_BEHIND_WINDOW,
-            )
-        )
-        effect.setState_(
-            getattr(
-                AppKit,
-                "NSVisualEffectStateActive",
-                _NS_VISUAL_EFFECT_STATE_ACTIVE,
-            )
-        )
-        effect.setEmphasized_(False)
+        mask = width_sizable | height_sizable
 
         prev_opaque = bool(ns_window.isOpaque())
         try:
@@ -208,21 +246,85 @@ def apply_glass(widget, enabled: bool, *, radius: float = 16.0) -> bool:
         except Exception:
             prev_bg = None
 
-        # Keep Qt's content view above the effect view inside the container.
-        # Replace the window's contentView first so AppKit releases the old
-        # content view from the frame view before we reparent it.
-        container.addSubview_(effect)
-        ns_window.setContentView_(container)
-        try:
-            old_content.removeFromSuperview()
-        except Exception:
-            pass
-        old_content.setFrame_(container.bounds())
-        old_content.setAutoresizingMask_(width_sizable | height_sizable)
-        container.addSubview_(old_content)
+        liquid_cls = _liquid_glass_class()
+        if liquid_cls is not None:
+            # Liquid Glass (macOS 26+). Keep Qt's QNSView as the window's
+            # contentView so Qt can still resize/move the NSWindow; the
+            # glass view sits directly below it in the frame view.
+            container = liquid_cls.alloc().initWithFrame_(old_content.frame())
+            container.setAutoresizingMask_(mask)
+            try:
+                container.setStyle_(
+                    getattr(
+                        AppKit,
+                        "NSGlassEffectViewStyleRegular",
+                        _NS_GLASS_EFFECT_VIEW_STYLE_REGULAR,
+                    )
+                )
+            except Exception as exc:
+                _dbg(f"set liquid glass style: {exc!r}")
+            try:
+                container.setCornerRadius_(float(max(0.0, radius)))
+            except Exception as exc:
+                _dbg(f"set liquid glass corner radius: {exc!r}")
+            _set_corner_radius(container, radius)
+            host.addSubview_positioned_relativeTo_(
+                container,
+                getattr(AppKit, "NSWindowBelow", -1),
+                old_content,
+            )
+            container.setFrame_(old_content.frame())
+            kind = "liquid"
+            effect = None
+        else:
+            container = AppKit.NSView.alloc().initWithFrame_(old_content.frame())
+            container.setAutoresizingMask_(mask)
+            _set_corner_radius(container, radius)
+
+            effect = AppKit.NSVisualEffectView.alloc().initWithFrame_(
+                container.bounds()
+            )
+            effect.setAutoresizingMask_(mask)
+            effect.setMaterial_(
+                getattr(
+                    AppKit,
+                    "NSVisualEffectMaterialPopover",
+                    _NS_VISUAL_EFFECT_MATERIAL_POPOVER,
+                )
+            )
+            effect.setBlendingMode_(
+                getattr(
+                    AppKit,
+                    "NSVisualEffectBlendingModeBehindWindow",
+                    _NS_VISUAL_EFFECT_BLENDING_MODE_BEHIND_WINDOW,
+                )
+            )
+            effect.setState_(
+                getattr(
+                    AppKit,
+                    "NSVisualEffectStateActive",
+                    _NS_VISUAL_EFFECT_STATE_ACTIVE,
+                )
+            )
+            effect.setEmphasized_(False)
+
+            # Keep the effect directly behind Qt's content view in the
+            # frame view, without replacing NSWindow.contentView.
+            container.addSubview_(effect)
+            host.addSubview_positioned_relativeTo_(
+                container,
+                getattr(AppKit, "NSWindowBelow", -1),
+                old_content,
+            )
+            container.setFrame_(old_content.frame())
+            kind = "visual"
 
         ns_window.setOpaque_(False)
         ns_window.setBackgroundColor_(AppKit.NSColor.clearColor())
+        if hasattr(ns_window, "setHasShadow_"):
+            ns_window.setHasShadow_(shadow)
+        if hasattr(ns_window, "invalidateShadow"):
+            ns_window.invalidateShadow()
         setattr(
             widget,
             "_alttabber_glass_state",
@@ -230,6 +332,7 @@ def apply_glass(widget, enabled: bool, *, radius: float = 16.0) -> bool:
                 "window": ns_window,
                 "container": container,
                 "effect": effect,
+                "kind": kind,
                 "old_content": old_content,
                 "prev_opaque": prev_opaque,
                 "prev_bg": prev_bg,

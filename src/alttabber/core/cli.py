@@ -187,7 +187,7 @@ def _maybe_apply_rules() -> None:
         pass
 
 
-def _ensure_qapp() -> "object":
+def _ensure_qapp(cfg: Config) -> "object":
     from PySide6.QtWidgets import QApplication
 
     app = QApplication.instance()
@@ -196,6 +196,9 @@ def _ensure_qapp() -> "object":
         app = QApplication([sys.argv[0]])
         app.setApplicationName("Alt-Tabber")
         app.setQuitOnLastWindowClosed(False)
+    from .theme import apply_app_appearance
+
+    apply_app_appearance(cfg)
     return app
 
 
@@ -302,7 +305,7 @@ def run_dmenu(args) -> int:
 
 
 def _run_picker(cfg: Config, items: list[str], args) -> list[str] | None:
-    _ensure_qapp()
+    _ensure_qapp(cfg)
     from PySide6.QtCore import QTimer
     from .dmenu import PickerWindow
 
@@ -375,7 +378,7 @@ def _run_show_once(cfg: Config, mode: str, query: str, fmt: str) -> int:
         print(f"alttabber: {exc}", file=sys.stderr)
         return 2
 
-    _ensure_qapp()
+    _ensure_qapp(cfg)
     from PySide6.QtCore import QTimer
     from .palette import PaletteWindow
 
@@ -446,7 +449,7 @@ def run_mode(args) -> int:
     if not sep:
         print("alttabber: --sep must not be empty", file=sys.stderr)
         return 2
-    _ensure_qapp()
+    _ensure_qapp(cfg)
     from PySide6.QtCore import QTimer
 
     _maybe_apply_rules()

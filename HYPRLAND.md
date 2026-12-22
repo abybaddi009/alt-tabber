@@ -262,7 +262,7 @@ generator. With the default `[theme] source = "auto"` (and no explicit
 palette_file = ""          # explicit file still wins over auto discovery
 source = "auto"            # "auto" | "hyprland" | "none"
 palette_candidates = ["~/.config/my-shell/colors.json"]
-material = "solid"         # macOS: "glass" for native NSVisualEffectView blur
+material = "solid"         # macOS: "glass" (default) for native glass/vibrancy
 ```
 
 Supported files: TOML/JSON with direct overlay keys, matugen/Material aliases

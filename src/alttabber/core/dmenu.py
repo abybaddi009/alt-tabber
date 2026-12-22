@@ -11,6 +11,7 @@ import sys
 
 from PySide6.QtCore import QEvent, QSize, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
+    QFrame,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -24,8 +25,12 @@ from .matcher import score_text
 from .screens import target_screen
 from .theme import (
     Tokens,
+    OVERLAY_RADIUS,
+    SELECTION_RADIUS,
     glass_enabled_for,
+    scrollbar_style,
     glass_overlay_palette,
+    paint_styled_background,
     overlay_palette_from_config,
     ui_scale,
 )
@@ -99,6 +104,10 @@ class PickerWindow(QWidget):
         layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(10)
         layout.addWidget(self._field)
+        divider = QFrame()
+        divider.setObjectName("pickerDivider")
+        divider.setFixedHeight(1)
+        layout.addWidget(divider)
         layout.addWidget(self._list, stretch=1)
         layout.addWidget(self._hint)
 
@@ -112,23 +121,23 @@ class PickerWindow(QWidget):
         accent = ov.accent or self._tokens.accent
         accent_text = ov.accent_text or self._tokens.accent_text
         scale = self._scale
-        field_font_px = max(11, round(15 * scale))
+        field_font_px = max(11, round(20 * scale))
         list_font_px = max(10, round(13 * scale))
         item_pad_v = max(4, round(6 * scale))
         item_pad_h = max(6, round(8 * scale))
         self.setStyleSheet(
-            f"PickerWindow{{background:{ov.background};border-radius:16px;}}"
-            f"QLineEdit{{background:{ov.field_bg};border:1px solid {ov.field_border};"
-            f"border-radius:12px;padding:10px 14px;font-size:{field_font_px}px;"
+            f"PickerWindow{{background:{ov.background};border-radius:{OVERLAY_RADIUS}px;}}"
+            f"#pickerDivider{{background:{ov.separator};border:none;}}"
+            f"QLineEdit{{background:transparent;border:none;padding:10px 14px;font-size:{field_font_px}px;"
             f"color:{ov.text};selection-background-color:{accent};}}"
-            f"QLineEdit:focus{{border-color:{accent};}}"
-            f"#pickerList{{background:{ov.panel};border:none;border-radius:12px;"
+            f"#pickerList{{background:transparent;border:none;"
             f"outline:0;color:{ov.text};font-size:{list_font_px}px;padding:6px;}}"
             f"QListWidget::item{{padding:{item_pad_v}px {item_pad_h}px;"
-            f"border-radius:6px;}}"
+            f"border-radius:{SELECTION_RADIUS}px;}}"
             f"QListWidget::item:selected{{background:{accent};color:{accent_text};}}"
             f"QListWidget::item:hover:!selected{{background:{ov.hover};}}"
-            f"#pickerHint{{color:{ov.muted};font-size:{max(10, round(11 * scale))}px;}}"
+            + scrollbar_style(ov)
+            + f"#pickerHint{{color:{ov.muted};font-size:{max(10, round(11 * scale))}px;}}"
         )
         icon_px = max(16, round(20 * scale))
         self._list.setIconSize(QSize(icon_px, icon_px))
@@ -229,6 +238,16 @@ class PickerWindow(QWidget):
             return
         super().keyPressEvent(event)
 
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt override
+        paint_styled_background(self)
+
+    def hideEvent(self, event) -> None:  # noqa: N802 - Qt override
+        if sys.platform == "darwin":
+            from ..platform.macos.glass import apply_glass
+
+            apply_glass(self, enabled=False)
+        super().hideEvent(event)
+
     def _move_selection(self, down: bool) -> None:
         n = self._list.count()
         if n == 0:
@@ -284,7 +303,7 @@ class PickerWindow(QWidget):
         if sys.platform == "darwin":
             from ..platform.macos.glass import apply_glass
 
-            active = apply_glass(self, enabled=self._glass_requested, radius=16.0)
+            active = apply_glass(self, enabled=self._glass_requested, radius=OVERLAY_RADIUS)
             if self._glass_requested and not active:
                 self._glass_requested = False
                 self._overlay = overlay_palette_from_config(self.config)

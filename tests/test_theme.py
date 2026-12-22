@@ -65,6 +65,7 @@ def test_palette_window_uses_configured_palette_file(tmp_path: Path, qapp) -> No
     path = tmp_path / "palette.toml"
     path.write_text('background = "#123456"\ntext = "#abcdef"\n', encoding="utf-8")
     cfg = Config()
+    cfg.theme.material = "solid"
     cfg.theme.palette_file = str(path)
     palette = PaletteWindow(cfg)
     try:

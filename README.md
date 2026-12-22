@@ -123,12 +123,18 @@ built-in dark surface. `source = "hyprland"` restricts matching to the border
 accent; `source = "none"` disables discovery. See `HYPRLAND.md` for the exact
 search list and formats.
 
-On macOS, set `[theme] material = "glass"` (or enable **Glass overlay
-surfaces** in Settings) to render all overlays with native `NSVisualEffectView`
-blur behind a translucent tint. It respects macOS Reduce Transparency and
-falls back to the solid palette on non-macOS platforms or if vibrancy is
-unavailable. See `examples/quickshell-palette.toml` and `HYPRLAND.md` for the
+On macOS, overlays use the native glass material by default (**Glass overlay
+surfaces** in Settings, `[theme] material = "glass"`): macOS 26+ renders with
+`NSGlassEffectView` (Liquid Glass) and older versions fall back to
+`NSVisualEffectView` vibrancy, with a translucent tint that follows the system
+Light/Dark appearance. Set `[theme] material = "solid"` to disable glass. It
+respects macOS Reduce Transparency and falls back to the solid palette when
+glass is unavailable. See `examples/quickshell-palette.toml` and `HYPRLAND.md` for the
 socket protocol and Quickshell bind snippet.
+
+**Appearance** in Settings (`[theme] appearance = "system"`, `"light"` or
+`"dark"`) follows the system or forces one look for the overlays and the
+Settings window. Palette files keep their own colors.
 
 #### Script modes
 

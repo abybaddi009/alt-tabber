@@ -7,6 +7,7 @@ read them uniformly.
 from __future__ import annotations
 
 import shlex
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -83,6 +84,7 @@ UI_SIZES = ("small", "medium", "large")
 
 THEME_MATERIALS = ("solid", "glass")
 THEME_SOURCES = ("auto", "hyprland", "none")
+THEME_APPEARANCES = ("system", "light", "dark")
 
 
 @dataclass
@@ -90,10 +92,18 @@ class ThemeConfig:
     # Optional TOML/JSON overlay palette file (e.g. generated from the
     # desktop shell's theme). Empty keeps the built-in dark overlay colors.
     palette_file: str = ""
-    # "solid": opaque overlay chrome everywhere. "glass": macOS-only native
-    # NSVisualEffectView vibrancy behind a translucent tint; falls back to
-    # solid on other platforms, unsupported systems, or Reduce Transparency.
-    material: str = "solid"
+    # "solid": opaque overlay chrome everywhere. "glass": native macOS glass
+    # (NSGlassEffectView Liquid Glass on macOS 26+, NSVisualEffectView
+    # fallback) behind an appearance-adaptive translucent tint; falls back
+    # to solid on other platforms, unsupported systems, or Reduce
+    # Transparency. Defaults to glass on macOS, solid elsewhere.
+    material: str = field(
+        default_factory=lambda: "glass" if sys.platform == "darwin" else "solid"
+    )
+    # "light"/"dark" force that appearance for the app's own windows and the
+    # built-in overlay colors; "system" follows macOS (dark overlays on other
+    # platforms). Palette files keep their own colors.
+    appearance: str = "system"
     # Automatic palette matching: "auto" discovers the newest valid shell/
     # wallpaper palette file (Quickshell, matugen, wallust, pywal) and then
     # falls back to Hyprland's active border accent; "hyprland" uses only the
@@ -238,6 +248,11 @@ def _merge(cfg: Config, data: dict) -> Config:
             cfg.theme.palette_file = str(theme["palette_file"])
         if "material" in theme and str(theme["material"]) in THEME_MATERIALS:
             cfg.theme.material = str(theme["material"])
+        if (
+            "appearance" in theme
+            and str(theme["appearance"]) in THEME_APPEARANCES
+        ):
+            cfg.theme.appearance = str(theme["appearance"])
         if "source" in theme and str(theme["source"]) in THEME_SOURCES:
             cfg.theme.source = str(theme["source"])
         candidates = theme.get("palette_candidates")
@@ -313,6 +328,7 @@ def save_config(cfg: Config, path: Path | None = None) -> None:
         "[theme]",
         f'palette_file = {_toml_str(cfg.theme.palette_file)}',
         f'material = {_toml_str(cfg.theme.material)}',
+        f'appearance = {_toml_str(cfg.theme.appearance)}',
         f'source = {_toml_str(cfg.theme.source)}',
         "palette_candidates = ["
         + ", ".join(_toml_str(p) for p in cfg.theme.palette_candidates)

@@ -60,7 +60,7 @@ def test_start_returns_immediately_and_streams_results(qapp):
     assert time.monotonic() - t0 < 0.05, "start() blocked on capture"
 
     assert _pump_until(qapp, lambda: len(got) == 3)
-    assert got == [(gen, 1), (gen, 2), (gen, 3)]
+    assert set(got) == {(gen, 1), (gen, 2), (gen, 3)}
 
 
 def test_cancel_stops_worker_before_remaining_windows(qapp):
@@ -94,5 +94,5 @@ def test_grid_picks_up_previews_that_arrive_after_entries(qapp):
     grid.set_previews(previews)
 
     tile_after = grid._container.tile(0)
-    assert tile_after is not tile_before, "tile not rebuilt with new preview"
+    assert tile_after is tile_before, "preview should update in place"
     assert tile_after._signature[2] == id(pix)
