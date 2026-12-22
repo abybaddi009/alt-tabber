@@ -70,12 +70,58 @@ _UI_SIZES = [
     ("large", "Large"),
 ]
 
+_PALETTE_DESIGNS = [
+    ("modal", "Modal"),
+    ("dock", "Dock"),
+]
+
+_PALETTE_STYLES = [
+    ("thumbnails", "Thumbnails"),
+    ("icons", "Icons"),
+    ("small", "Small"),
+]
+
+_PALETTE_PANEL_SIZES = [
+    ("compact", "Compact"),
+    ("standard", "Standard"),
+    ("large", "Large"),
+]
+
+_PALETTE_POSITIONS = [
+    ("center", "Center"),
+    ("upper", "Upper third"),
+]
+
+_PALETTE_DOCK_SIDES = [
+    ("top", "Top"),
+    ("bottom", "Bottom"),
+    ("left", "Left"),
+    ("right", "Right"),
+]
+
+_PALETTE_ICON_SIZES = [
+    ("small", "Small"),
+    ("medium", "Medium"),
+    ("large", "Large"),
+]
+
+_PALETTE_RESULT_ORDER = [
+    ("windows_first", "Windows first"),
+    ("best_match", "Best match first"),
+]
+
+_PALETTE_REMEMBER = [
+    ("on", "On"),
+    ("off", "Off"),
+]
+
 # Sidebar sections: (title, icon glyph, icon tile color). Glyphs use the
 # text presentation selector (U+FE0E) where needed so they take the white
 # pen color instead of rendering as color emoji.
 _SECTIONS = [
     ("General", "⚙︎", "#8e8e93"),
     ("Switcher", "❐", "#3478f6"),
+    ("Palette", "▦", "#34c759"),
     ("Shortcuts", "⌘", "#af52de"),
     ("About", "ℹ︎", "#f09a37"),
 ]
@@ -477,16 +523,31 @@ class _Card(QFrame):
             sep.setFixedHeight(1)
             self._lay.addWidget(sep)
 
-    def add_row(self, label: str, widget: QWidget) -> None:
-        """Label on the left, control right-aligned — macOS settings style."""
-        self._maybe_separator()
-        row = QHBoxLayout()
+    def add_row(self, label: str, widget: QWidget) -> QWidget:
+        """Label on the left, control right-aligned — macOS settings style.
+
+        Returns the row container so callers can hide it (and its separator)
+        when a setting does not apply to the current mode.
+        """
+        wrapper = QWidget()
+        wrap_lay = QVBoxLayout(wrapper)
+        wrap_lay.setContentsMargins(0, 0, 0, 0)
+        wrap_lay.setSpacing(0)
+        if self._count:
+            sep = QFrame()
+            sep.setObjectName("separator")
+            sep.setFixedHeight(1)
+            wrap_lay.addWidget(sep)
+        row_widget = QWidget()
+        row = QHBoxLayout(row_widget)
         row.setContentsMargins(0, 9, 0, 9)
         row.addWidget(QLabel(label))
         row.addStretch(1)
         row.addWidget(widget)
-        self._lay.addLayout(row)
+        wrap_lay.addWidget(row_widget)
+        self._lay.addWidget(wrapper)
         self._count += 1
+        return wrapper
 
     def add_full(self, widget: QWidget) -> None:
         """A row spanning the card's full width (e.g. the theme picker)."""
@@ -532,8 +593,8 @@ class _Page(QWidget):
         """Close the current group; the next row starts a fresh card."""
         self._card = None
 
-    def add_row(self, label: str, widget: QWidget) -> None:
-        self.card().add_row(label, widget)
+    def add_row(self, label: str, widget: QWidget) -> QWidget:
+        return self.card().add_row(label, widget)
 
     def add_full(self, widget: QWidget) -> None:
         self.card().add_full(widget)
@@ -593,27 +654,6 @@ class SettingsDialog(QDialog):
         )
         general.add_row("Appearance", self._appearance)
 
-        self._max_results = QSpinBox()
-        self._max_results.setRange(1, 100)
-        self._max_results.setValue(config.palette.max_results)
-        general.add_row("Maximum palette results", self._max_results)
-
-        self._windows_first = QCheckBox()
-        self._windows_first.setChecked(config.palette.windows_first)
-        general.add_row(
-            "Rank open windows above unopened apps", self._windows_first
-        )
-
-        self._overview_enabled = QCheckBox()
-        self._overview_enabled.setChecked(config.palette.overview_enabled)
-        general.add_row(
-            "Show open windows overview grid", self._overview_enabled
-        )
-
-        self._overview_columns = QSpinBox()
-        self._overview_columns.setRange(2, 8)
-        self._overview_columns.setValue(config.palette.overview_columns)
-        general.add_row("Overview tiles per row", self._overview_columns)
         general.add_stretch()
 
         # ---- Switcher page ----
@@ -686,6 +726,82 @@ class SettingsDialog(QDialog):
         switcher.add_full(excl_box)
         switcher.add_stretch()
 
+        # ---- Palette page ----
+        palette = _Page(
+            "Palette", "Choose how the launcher palette looks and behaves."
+        )
+
+        self._palette_design = _SegmentedControl(
+            _PALETTE_DESIGNS, config.palette.design
+        )
+        palette.add_row("Design", self._palette_design)
+
+        self._palette_style = _SegmentedControl(
+            _PALETTE_STYLES, config.palette.style
+        )
+        self._palette_style_row = palette.add_row("Style", self._palette_style)
+
+        self._palette_panel_size = _SegmentedControl(
+            _PALETTE_PANEL_SIZES, config.palette.panel_size
+        )
+        self._palette_panel_row = palette.add_row(
+            "Panel size", self._palette_panel_size
+        )
+
+        self._palette_position = _SegmentedControl(
+            _PALETTE_POSITIONS, config.palette.position
+        )
+        self._palette_position_row = palette.add_row(
+            "Position", self._palette_position
+        )
+
+        self._palette_side = _SegmentedControl(
+            _PALETTE_DOCK_SIDES, config.palette.dock_side
+        )
+        self._palette_side_row = palette.add_row("Side", self._palette_side)
+
+        self._palette_icon_size = _SegmentedControl(
+            _PALETTE_ICON_SIZES, config.palette.icon_size
+        )
+        self._palette_icon_size_row = palette.add_row(
+            "Icon size", self._palette_icon_size
+        )
+
+        palette.new_card()
+
+        self._max_results = QSpinBox()
+        self._max_results.setRange(1, 100)
+        self._max_results.setValue(config.palette.max_results)
+        palette.add_row("Maximum results", self._max_results)
+
+        self._palette_result_order = _SegmentedControl(
+            _PALETTE_RESULT_ORDER,
+            "windows_first" if config.palette.windows_first else "best_match",
+        )
+        palette.add_row("Result order", self._palette_result_order)
+
+        self._palette_remember = _SegmentedControl(
+            _PALETTE_REMEMBER,
+            "on" if config.palette.remember_search else "off",
+        )
+        palette.add_row("Remember last search", self._palette_remember)
+
+        # Rows that only apply to one design; hidden live as Design changes.
+        self._palette_modal_rows = [
+            self._palette_style_row,
+            self._palette_panel_row,
+            self._palette_position_row,
+        ]
+        self._palette_dock_rows = [
+            self._palette_side_row,
+            self._palette_icon_size_row,
+        ]
+        self._palette_design.value_changed.connect(
+            lambda _value: self._update_palette_design_rows()
+        )
+        self._update_palette_design_rows()
+        palette.add_stretch()
+
         # ---- Shortcuts page ----
         shortcuts = _Page(
             "Shortcuts",
@@ -738,6 +854,7 @@ class SettingsDialog(QDialog):
         self._stack = QStackedWidget()
         self._stack.addWidget(general)
         self._stack.addWidget(switcher)
+        self._stack.addWidget(palette)
         self._stack.addWidget(shortcuts)
         self._stack.addWidget(about)
 
@@ -842,15 +959,31 @@ class SettingsDialog(QDialog):
             return False
         return False
 
+    def _update_palette_design_rows(self) -> None:
+        is_dock = self._palette_design.value() == "dock"
+        for row in self._palette_modal_rows:
+            row.setVisible(not is_dock)
+        for row in self._palette_dock_rows:
+            row.setVisible(is_dock)
+
     def _on_save(self) -> None:
         cfg = self._config
         cfg.hotkeys.launcher = self._launcher.text().strip()
         cfg.hotkeys.app_switcher = self._app_switcher.text().strip()
         cfg.hotkeys.window_switcher = self._window_switcher.text().strip()
         cfg.palette.max_results = self._max_results.value()
-        cfg.palette.windows_first = self._windows_first.isChecked()
-        cfg.palette.overview_enabled = self._overview_enabled.isChecked()
-        cfg.palette.overview_columns = self._overview_columns.value()
+        cfg.palette.windows_first = (
+            self._palette_result_order.value() != "best_match"
+        )
+        cfg.palette.design = self._palette_design.value() or "modal"
+        cfg.palette.style = self._palette_style.value() or "thumbnails"
+        cfg.palette.panel_size = (
+            self._palette_panel_size.value() or "standard"
+        )
+        cfg.palette.position = self._palette_position.value() or "center"
+        cfg.palette.dock_side = self._palette_side.value() or "right"
+        cfg.palette.icon_size = self._palette_icon_size.value() or "medium"
+        cfg.palette.remember_search = self._palette_remember.value() == "on"
         cfg.switcher.expand_windows = self._expand_windows.isChecked()
         cfg.switcher.show_previews = self._show_previews.isChecked()
         cfg.switcher.theme = self._theme_picker.value()

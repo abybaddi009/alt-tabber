@@ -7,8 +7,23 @@ app_switcher = "Alt+Tab"
 window_switcher = "Alt+`"
 
 [palette]
+# "modal" (centered panel) or "dock" (edge-attached panel).
+design = "modal"
+# Modal styles: "thumbnails" (list + preview grid), "icons", or "small".
+style = "thumbnails"
+# Modal panel size: "compact", "standard" or "large".
+panel_size = "standard"
+# Modal position: "center" or "upper" (upper third).
+position = "center"
+# Dock edge: "top", "bottom", "left" or "right".
+dock_side = "right"
+# Dock icon/text size: "small", "medium" or "large".
+icon_size = "medium"
 max_results = 12
 windows_first = true
+# Restore the last search text selected (typing replaces it) until quit;
+# never written to disk.
+remember_search = false
 
 # Hide the tray icon when Quickshell already provides a system tray.
 # show_tray = false

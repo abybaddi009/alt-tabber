@@ -677,6 +677,11 @@ def scrollbar_style(ov: OverlayPalette) -> str:
         "border-radius:3px;min-height:24px;}"
         "QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{height:0;}"
         "QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical{background:none;}"
+        "QScrollBar:horizontal{background:transparent;border:none;height:6px;margin:0;}"
+        f"QScrollBar::handle:horizontal{{background:{ov.separator};"
+        "border-radius:3px;min-width:24px;}"
+        "QScrollBar::add-line:horizontal,QScrollBar::sub-line:horizontal{width:0;}"
+        "QScrollBar::add-page:horizontal,QScrollBar::sub-page:horizontal{background:none;}"
     )
 
 

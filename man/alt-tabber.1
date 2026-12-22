@@ -108,6 +108,56 @@ top-level
 and
 .BR excluded_window_titles .
 .TP
+.B [palette] design
+.B modal
+(default; centered panel) or
+.B dock
+(panel attached to one screen edge, shown only while the launcher is open).
+.TP
+.B [palette] style
+Modal layout:
+.B thumbnails
+(default; result list and preview grid),
+.B icons
+(icon grid with titles), or
+.B small
+(compact rows). The
+.B icons
+and
+.B small
+styles do not capture window previews.
+.TP
+.B [palette] panel_size
+Modal size:
+.BR compact ", " standard " (default), or " large .
+.TP
+.B [palette] position
+Modal vertical position:
+.B center
+(default) or
+.B upper
+(upper third).
+.TP
+.B [palette] dock_side
+Dock edge:
+.BR top ", " bottom ", " left ", or " right " (default).
+.TP
+.B [palette] icon_size
+Dock icon, text, and panel size:
+.BR small ", " medium " (default), or " large .
+.TP
+.B [palette] max_results
+Maximum number of palette results (default 12).
+.TP
+.B [palette] windows_first
+When true (default), open windows rank above apps that are not running;
+false orders by best match.
+.TP
+.B [palette] remember_search
+When true, restore the last search text selected so typing replaces it.
+Lasts until the app quits and is never written to disk. An explicit initial
+query takes priority. Default false.
+.TP
 .B show_tray
 Set false when Quickshell owns the system tray.
 .TP

@@ -170,6 +170,41 @@ preview of your selection) and **Window Previews** (every window shown as its
 own thumbnail), choose whether Alt+Tab lists apps or every individual window,
 and re-record any hotkey by simply pressing the new combo.
 
+### Palette settings
+
+The **Palette** section in Settings controls the Command+A launcher. Changes
+apply immediately.
+
+| Setting | Choices (default bold) | Shown for |
+|---|---|---|
+| Design | **Modal**, Dock | Always |
+| Style | **Thumbnails**, Icons, Small | Modal |
+| Panel size | Compact, **Standard**, Large | Modal |
+| Position | **Center**, Upper third | Modal |
+| Side | Top, Bottom, Left, **Right** | Dock |
+| Icon size | Small, **Medium**, Large | Dock |
+| Maximum results | Number, **12** | Always |
+| Result order | **Windows first**, Best match first | Always |
+| Remember last search | On, **Off** | Always |
+
+The default **Modal / Thumbnails** design is the centered panel with a result
+list and thumbnail grid. **Icons** shows a grid of app icons with window
+titles, and **Small** shows one compact row per result. Both list windows and
+apps and do not capture previews. **Dock** attaches the panel to one screen
+edge: Left/Right show a vertical list, while Top/Bottom show a horizontal row
+with the selected item's full title beside the search box. The dock appears
+only while the launcher is open and slides in from its edge (skipped when
+Reduce Motion is on).
+
+**Remember last search** restores the previous query selected so typing
+replaces it. It lasts until Alt-Tabber quits and is never saved to disk.
+An explicit initial query (for example `--query`) takes priority.
+
+Older config files still load: the removed `palette.overview_enabled = false`
+becomes `style = "small"`, and the removed `palette.overview_columns` value is
+ignored. Palette keys live under `[palette]` in `config.toml`; see
+`examples/config.toml`.
+
 ## Tests
 
 The suite uses pytest (install the test extras once):

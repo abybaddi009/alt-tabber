@@ -45,15 +45,34 @@ class HotkeyBindings:
 
 @dataclass
 class PaletteConfig:
+    # "modal": centered panel; "dock": panel attached to one screen edge.
+    design: str = "modal"
+    # Modal styles: "thumbnails" (results list + preview grid), "icons"
+    # (icon grid), "small" (compact rows).
+    style: str = "thumbnails"
+    # Modal panel size tier.
+    panel_size: str = "standard"
+    # Modal vertical position: "center" or "upper" (upper third).
+    position: str = "center"
+    # Dock edge: "top", "bottom", "left" or "right".
+    dock_side: str = "right"
+    # Dock icon/text size tier.
+    icon_size: str = "medium"
     # Maximum results shown in the launcher palette.
     max_results: int = 12
     # Open windows are ranked above unopened apps regardless of score.
     windows_first: bool = True
-    # Show a KDE-style grid of live window thumbnails below the palette
-    # results. Typing filters both the result list and the thumbnail grid.
-    overview_enabled: bool = True
-    # Maximum thumbnail tiles per row in the overview grid.
-    overview_columns: int = 4
+    # Restore the last search text (selected, so typing replaces it) until
+    # the app quits. Never written to disk.
+    remember_search: bool = False
+
+
+PALETTE_DESIGNS = ("modal", "dock")
+PALETTE_STYLES = ("thumbnails", "icons", "small")
+PALETTE_PANEL_SIZES = ("compact", "standard", "large")
+PALETTE_POSITIONS = ("center", "upper")
+PALETTE_DOCK_SIDES = ("top", "bottom", "left", "right")
+PALETTE_ICON_SIZES = ("small", "medium", "large")
 
 
 SWITCHER_THEMES = ("default", "window_previews")
@@ -219,14 +238,29 @@ def _merge(cfg: Config, data: dict) -> Config:
 
     pal = data.get("palette")
     if isinstance(pal, dict):
+        if "design" in pal and str(pal["design"]) in PALETTE_DESIGNS:
+            cfg.palette.design = str(pal["design"])
+        if "style" in pal and str(pal["style"]) in PALETTE_STYLES:
+            cfg.palette.style = str(pal["style"])
+        elif "overview_enabled" in pal:
+            # Legacy switch: thumbnails off becomes the Small style.
+            if not bool(pal["overview_enabled"]):
+                cfg.palette.style = "small"
+        if "panel_size" in pal and str(pal["panel_size"]) in PALETTE_PANEL_SIZES:
+            cfg.palette.panel_size = str(pal["panel_size"])
+        if "position" in pal and str(pal["position"]) in PALETTE_POSITIONS:
+            cfg.palette.position = str(pal["position"])
+        if "dock_side" in pal and str(pal["dock_side"]) in PALETTE_DOCK_SIDES:
+            cfg.palette.dock_side = str(pal["dock_side"])
+        if "icon_size" in pal and str(pal["icon_size"]) in PALETTE_ICON_SIZES:
+            cfg.palette.icon_size = str(pal["icon_size"])
         if "max_results" in pal:
             cfg.palette.max_results = int(pal["max_results"])
         if "windows_first" in pal:
             cfg.palette.windows_first = bool(pal["windows_first"])
-        if "overview_enabled" in pal:
-            cfg.palette.overview_enabled = bool(pal["overview_enabled"])
-        if "overview_columns" in pal:
-            cfg.palette.overview_columns = int(pal["overview_columns"])
+        if "remember_search" in pal:
+            cfg.palette.remember_search = bool(pal["remember_search"])
+        # Legacy "overview_columns" is intentionally ignored.
 
     sw = data.get("switcher")
     if isinstance(sw, dict):
@@ -315,10 +349,15 @@ def save_config(cfg: Config, path: Path | None = None) -> None:
         f'window_switcher = {_toml_str(cfg.hotkeys.window_switcher)}',
         "",
         "[palette]",
+        f'design = {_toml_str(cfg.palette.design)}',
+        f'style = {_toml_str(cfg.palette.style)}',
+        f'panel_size = {_toml_str(cfg.palette.panel_size)}',
+        f'position = {_toml_str(cfg.palette.position)}',
+        f'dock_side = {_toml_str(cfg.palette.dock_side)}',
+        f'icon_size = {_toml_str(cfg.palette.icon_size)}',
         f"max_results = {int(cfg.palette.max_results)}",
         f"windows_first = {'true' if cfg.palette.windows_first else 'false'}",
-        f"overview_enabled = {'true' if cfg.palette.overview_enabled else 'false'}",
-        f"overview_columns = {int(cfg.palette.overview_columns)}",
+        f"remember_search = {'true' if cfg.palette.remember_search else 'false'}",
         "",
         "[switcher]",
         f"expand_windows = {'true' if cfg.switcher.expand_windows else 'false'}",

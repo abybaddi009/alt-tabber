@@ -68,8 +68,24 @@ _G.__alttabber_rules = {
                    match = { class = "^alttabber$", title = "^Alt-Tabber Switcher$" },
                    float = true, move = { "(monitor_w - window_w) * 0.5",
                                           "(monitor_h * 0.4) - (window_h * 0.5)" } }),
+  -- Palette windows carry their design/position in the title:
+  -- "Alt-Tabber Palette", "Alt-Tabber Palette Upper", or
+  -- "Alt-Tabber Dock Left|Right|Top|Bottom".
+  hl.window_rule({ name = "alttabber-palette-center",
+                   match = { class = "^alttabber$", title = "^Alt-Tabber Palette$" },
+                   move = { "(monitor_w - window_w) * 0.5",
+                            "(monitor_h - window_h) * 0.5" } }),
+  hl.window_rule({ name = "alttabber-dock-right",
+                   match = { class = "^alttabber$", title = "^Alt-Tabber Dock Right$" },
+                   move = { "(monitor_w - window_w)", "0" } }),
 }
 ```
+
+The app installs rules for the centered/upper palette and for all four dock
+edges (`Alt-Tabber Dock Left`, `Right`, `Top`, `Bottom`). Wayland still
+forbids client-side placement, so the dock edge is expressed as a Hyprland
+`move` rule rather than `QWindow.move()`. Hyprland has no macOS-style menu bar
+or Dock exclusive zones; the rules attach the dock to the monitor edge.
 
 ## Minimal Python mapping (module layout)
 

@@ -114,13 +114,147 @@ def should_enable(material: str) -> bool:
     )
 
 
-def _set_corner_radius(container, radius: float) -> None:
+_ALL_CORNERS = ("top-left", "top-right", "bottom-right", "bottom-left")
+# CALayer.maskedCorners uses the layer's coordinate system. AppKit layers
+# are y-up unless geometry is flipped.
+_CORNER_BITS_Y_DOWN = {
+    "top-left": 1 << 0,
+    "top-right": 1 << 1,
+    "bottom-left": 1 << 2,
+    "bottom-right": 1 << 3,
+}
+_CORNER_BITS_Y_UP = {
+    "top-left": 1 << 2,
+    "top-right": 1 << 3,
+    "bottom-left": 1 << 0,
+    "bottom-right": 1 << 1,
+}
+
+
+def _masked_corner_bits(
+    corners: tuple[str, ...] | None, flipped: bool
+) -> int:
+    bits = _CORNER_BITS_Y_DOWN if flipped else _CORNER_BITS_Y_UP
+    selected = _ALL_CORNERS if corners is None else corners
+    mask = 0
+    for corner in selected:
+        mask |= bits.get(corner, 0)
+    return mask
+
+
+def _liquid_view_radius(
+    radius: float, rounded_corners: tuple[str, ...] | None
+) -> float:
+    """NSGlassEffectView shapes its glass uniformly; leave non-uniform clips to the layer."""
+    if rounded_corners is None or set(rounded_corners) == set(_ALL_CORNERS):
+        return float(max(0.0, radius))
+    return 0.0
+
+
+_FLUSH_SIDE_NAMES = ("top", "right", "bottom", "left")
+
+
+def _flush_bleed(radius: float, flush_sides: tuple[str, ...] | None) -> float:
+    """Overhang needed to hide the glass rim on display-edge sides."""
+    if not flush_sides:
+        return 0.0
+    # Extend past the panel edge by more than the corner radius so the
+    # rounded corner arc and glass rim sit outside the window entirely.
+    return max(2.0, float(max(0.0, radius)) + 2.0)
+
+
+def _frame_xywh(frame) -> tuple[float, float, float, float]:
+    try:
+        origin = frame.origin
+        size = frame.size
+        return (
+            float(origin.x),
+            float(origin.y),
+            float(size.width),
+            float(size.height),
+        )
+    except Exception:
+        return (
+            float(frame[0]),
+            float(frame[1]),
+            float(frame[2]),
+            float(frame[3]),
+        )
+
+
+def _glass_frame(
+    base_frame,
+    radius: float,
+    flush_sides: tuple[str, ...] | None,
+    flipped: bool,
+):
+    """Frame for the glass sibling, extended past flush (screen-edge) sides."""
+    sides = {side for side in (flush_sides or ()) if side in _FLUSH_SIDE_NAMES}
+    joy = _frame_xywh(base_frame)
+    x, y, w, h = joy
+    bleed = _flush_bleed(radius, tuple(sides))
+    if bleed:
+        if "left" in sides:
+            x -= bleed
+            w += bleed
+        if "right" in sides:
+            w += bleed
+        if "top" in sides:
+            h += bleed
+            if flipped:
+                y -= bleed
+        if "bottom" in sides:
+            if flipped:
+                h += bleed
+            else:
+                y -= bleed
+                h += bleed
+    try:
+        base_frame.origin
+    except Exception:
+        return (x, y, w, h)
+    return ((x, y), (w, h))
+
+
+def _position_glass(
+    container,
+    old_content,
+    host,
+    radius: float,
+    rounded_corners: tuple[str, ...] | None,
+    flush_sides: tuple[str, ...] | None,
+) -> None:
+    try:
+        flipped = bool(host.isFlipped()) if hasattr(host, "isFlipped") else False
+    except Exception:
+        flipped = False
+    try:
+        frame = _glass_frame(
+            old_content.frame(), radius, flush_sides, flipped
+        )
+        container.setFrame_(frame)
+    except Exception as exc:
+        _dbg(f"position glass: {exc!r}")
+
+
+def _set_corner_radius(
+    container,
+    radius: float,
+    rounded_corners: tuple[str, ...] | None = None,
+) -> None:
     try:
         container.setWantsLayer_(True)
         layer = container.layer()
         if layer is not None:
             layer.setCornerRadius_(float(max(0.0, radius)))
             layer.setMasksToBounds_(True)
+            set_masked = getattr(layer, "setMaskedCorners_", None)
+            if set_masked is not None:
+                try:
+                    flipped = bool(layer.isGeometryFlipped())
+                except Exception:
+                    flipped = False
+                set_masked(_masked_corner_bits(rounded_corners, flipped))
     except Exception as exc:
         _dbg(f"set corner radius: {exc!r}")
 
@@ -167,7 +301,13 @@ def _remove_glass(widget) -> None:
 
 
 def apply_glass(
-    widget, enabled: bool, *, radius: float = 16.0, shadow: bool = True
+    widget,
+    enabled: bool,
+    *,
+    radius: float = 16.0,
+    shadow: bool = True,
+    rounded_corners: tuple[str, ...] | None = None,
+    flush_sides: tuple[str, ...] | None = None,
 ) -> bool:
     """Install/refresh or remove native glass on ``widget``'s NSWindow.
 
@@ -206,7 +346,9 @@ def apply_glass(
             if attached:
                 if state.get("kind") == "liquid":
                     try:
-                        container.setCornerRadius_(float(max(0.0, radius)))
+                        container.setCornerRadius_(
+                            _liquid_view_radius(radius, rounded_corners)
+                        )
                         container.setStyle_(
                             getattr(
                                 AppKit,
@@ -216,9 +358,20 @@ def apply_glass(
                         )
                     except Exception as exc:
                         _dbg(f"refresh liquid glass: {exc!r}")
-                    _set_corner_radius(container, radius)
+                    _set_corner_radius(container, radius, rounded_corners)
                 else:
-                    _set_corner_radius(container, radius)
+                    _set_corner_radius(container, radius, rounded_corners)
+                old = state.get("old_content")
+                host = old.superview() if old is not None else None
+                if old is not None and host is not None:
+                    _position_glass(
+                        container,
+                        old,
+                        host,
+                        radius,
+                        rounded_corners,
+                        flush_sides,
+                    )
                 ns_window.setOpaque_(False)
                 ns_window.setBackgroundColor_(AppKit.NSColor.clearColor())
                 return True
@@ -264,22 +417,29 @@ def apply_glass(
             except Exception as exc:
                 _dbg(f"set liquid glass style: {exc!r}")
             try:
-                container.setCornerRadius_(float(max(0.0, radius)))
+                container.setCornerRadius_(
+                    _liquid_view_radius(radius, rounded_corners)
+                )
             except Exception as exc:
                 _dbg(f"set liquid glass corner radius: {exc!r}")
-            _set_corner_radius(container, radius)
+            _set_corner_radius(container, radius, rounded_corners)
             host.addSubview_positioned_relativeTo_(
                 container,
                 getattr(AppKit, "NSWindowBelow", -1),
                 old_content,
             )
-            container.setFrame_(old_content.frame())
+            _position_glass(
+                container, old_content, host, radius, rounded_corners, flush_sides
+            )
             kind = "liquid"
             effect = None
         else:
             container = AppKit.NSView.alloc().initWithFrame_(old_content.frame())
             container.setAutoresizingMask_(mask)
-            _set_corner_radius(container, radius)
+            _set_corner_radius(container, radius, rounded_corners)
+            _position_glass(
+                container, old_content, host, radius, rounded_corners, flush_sides
+            )
 
             effect = AppKit.NSVisualEffectView.alloc().initWithFrame_(
                 container.bounds()
@@ -316,7 +476,6 @@ def apply_glass(
                 getattr(AppKit, "NSWindowBelow", -1),
                 old_content,
             )
-            container.setFrame_(old_content.frame())
             kind = "visual"
 
         ns_window.setOpaque_(False)

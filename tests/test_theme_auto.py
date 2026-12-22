@@ -560,12 +560,19 @@ def test_apply_glass_uses_liquid_glass_when_available(monkeypatch) -> None:
             class _Layer:
                 corner_radius = None
                 masks_to_bounds = False
+                masked_corners = None
 
                 def setCornerRadius_(inner_self, value) -> None:
                     inner_self.corner_radius = value
 
                 def setMasksToBounds_(inner_self, value) -> None:
                     inner_self.masks_to_bounds = bool(value)
+
+                def isGeometryFlipped(inner_self) -> bool:
+                    return False
+
+                def setMaskedCorners_(inner_self, value) -> None:
+                    inner_self.masked_corners = value
 
             self._layer = _Layer()
 
@@ -743,11 +750,75 @@ def test_apply_glass_uses_liquid_glass_when_available(monkeypatch) -> None:
     assert window.backgroundColor() == "clear"
     assert window.shadow is True
 
-    # Refresh updates radius in place.
+    # A dock clips the layer to rounded inner corners only; NSGlassEffectView's
+    # uniform view radius must be zero so it cannot round the screen-side corners.
+    assert (
+        glass.apply_glass(
+            widget,
+            enabled=True,
+            radius=16.0,
+            rounded_corners=("top-right", "bottom-right"),
+        )
+        is True
+    )
+    assert top.corner_radius == 0.0
+    assert top.layer().corner_radius == 16.0
+    assert top.layer().masked_corners == 10
+
+    # A screen-edge side overhangs the window by radius + 2 so the glass rim
+    # and rounded corners sit outside while the free edges stay put.
+    assert (
+        glass.apply_glass(
+            widget,
+            enabled=True,
+            radius=16.0,
+            rounded_corners=("top-right", "bottom-right"),
+            flush_sides=("left",),
+        )
+        is True
+    )
+    assert top.frame() == (-18.0, 0.0, 658.0, 400.0)
+    assert top.layer().masked_corners == 10
+    assert (
+        glass.apply_glass(
+            widget,
+            enabled=True,
+            radius=16.0,
+            rounded_corners=("top-left", "bottom-left"),
+            flush_sides=("right",),
+        )
+        is True
+    )
+    assert top.frame() == (0.0, 0.0, 658.0, 400.0)
+    assert (
+        glass.apply_glass(
+            widget,
+            enabled=True,
+            radius=16.0,
+            rounded_corners=("bottom-left", "bottom-right"),
+            flush_sides=("top",),
+        )
+        is True
+    )
+    assert top.frame() == (0.0, 0.0, 640.0, 418.0)
+    assert (
+        glass.apply_glass(
+            widget,
+            enabled=True,
+            radius=16.0,
+            rounded_corners=("top-left", "top-right"),
+            flush_sides=("bottom",),
+        )
+        is True
+    )
+    assert top.frame() == (0.0, -18.0, 640.0, 418.0)
+
+    # Refresh updates radius in place; all-rounded corners use the view shape.
     assert glass.apply_glass(widget, enabled=True, radius=20.0) is True
     assert window.content is window.old_content
     assert top.corner_radius == 20.0
     assert top.layer().corner_radius == 20.0
+    assert top.layer().masked_corners == 15
     assert window.host.subviews.count(top) == 1
 
     # Disabling removes the glass sibling and restores the window background.
@@ -757,6 +828,50 @@ def test_apply_glass_uses_liquid_glass_when_available(monkeypatch) -> None:
     assert window.isOpaque() is True
     assert window.bg == "original"
     assert not hasattr(widget, "_alttabber_glass_state")
+
+
+def test_glass_frame_flush_sides_and_flipped_host() -> None:
+    from alttabber.platform.macos import glass
+
+    base = (10.0, 20.0, 300.0, 200.0)
+    assert glass._glass_frame(base, 10.0, None, False) == base
+    assert glass._glass_frame(base, 10.0, ("left",), False) == (
+        -2.0,
+        20.0,
+        312.0,
+        200.0,
+    )
+    assert glass._glass_frame(base, 10.0, ("right",), False) == (
+        10.0,
+        20.0,
+        312.0,
+        200.0,
+    )
+    assert glass._glass_frame(base, 10.0, ("top",), False) == (
+        10.0,
+        20.0,
+        300.0,
+        212.0,
+    )
+    assert glass._glass_frame(base, 10.0, ("bottom",), False) == (
+        10.0,
+        8.0,
+        300.0,
+        212.0,
+    )
+    # Flipped hosts measure y downward: top extends upward, bottom downward.
+    assert glass._glass_frame(base, 10.0, ("top",), True) == (
+        10.0,
+        8.0,
+        300.0,
+        212.0,
+    )
+    assert glass._glass_frame(base, 10.0, ("bottom",), True) == (
+        10.0,
+        20.0,
+        300.0,
+        212.0,
+    )
 
 
 def test_apply_glass_moves_to_replacement_window(monkeypatch) -> None:
@@ -1040,3 +1155,58 @@ def test_settings_saves_appearance(qapp, monkeypatch) -> None:
         assert saved[0].theme.appearance == "light"
     finally:
         dlg.deleteLater()
+
+def test_masked_corner_bits_map_each_dock_side(monkeypatch) -> None:
+    from alttabber.platform.macos import glass
+
+    # AppKit layers are y-up; top corners are the MaxY bits.
+    assert glass._masked_corner_bits(("top-right", "bottom-right"), False) == 10
+    assert glass._masked_corner_bits(("top-left", "bottom-left"), False) == 5
+    assert glass._masked_corner_bits(("bottom-right", "bottom-left"), False) == 3
+    assert glass._masked_corner_bits(("top-left", "top-right"), False) == 12
+    assert glass._masked_corner_bits(None, False) == 15
+    # Flipped layers put MinY at the visual top.
+    assert glass._masked_corner_bits(("top-right", "bottom-right"), True) == 10
+    assert glass._masked_corner_bits(("top-left", "top-right"), True) == 3
+
+
+def test_set_corner_radius_sets_masked_corners() -> None:
+    from alttabber.platform.macos import glass
+
+    class Layer:
+        def __init__(self) -> None:
+            self.radius = None
+            self.masks = None
+            self.masked = None
+
+        def setCornerRadius_(self, value) -> None:
+            self.radius = value
+
+        def setMasksToBounds_(self, value) -> None:
+            self.masks = value
+
+        def isGeometryFlipped(self) -> bool:
+            return False
+
+        def setMaskedCorners_(self, value) -> None:
+            self.masked = value
+
+    class View:
+        def __init__(self) -> None:
+            self._layer = Layer()
+
+        def setWantsLayer_(self, value) -> None:
+            pass
+
+        def layer(self):
+            return self._layer
+
+    view = View()
+    glass._set_corner_radius(view, 22.0, ("top-right", "bottom-right"))
+    assert view._layer.radius == 22.0
+    assert view._layer.masks is True
+    assert view._layer.masked == 10
+
+    # Re-applying with all corners resets the mask back to all four.
+    glass._set_corner_radius(view, 22.0, None)
+    assert view._layer.masked == 15

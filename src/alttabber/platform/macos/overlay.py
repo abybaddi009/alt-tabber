@@ -64,6 +64,21 @@ def secure_input_enabled() -> bool:
         return False
 
 
+def reduce_motion() -> bool:
+    """Whether macOS Accessibility > Display > Reduce Motion is enabled."""
+    if sys.platform != "darwin":
+        return False
+    try:
+        from AppKit import NSWorkspace  # type: ignore
+
+        return bool(
+            NSWorkspace.sharedWorkspace()
+            .accessibilityDisplayShouldReduceMotion()
+        )
+    except Exception:
+        return False
+
+
 def _frontmost_app_is_fullscreen() -> bool:
     """Whether the frontmost app's focused window is in native fullscreen.
 

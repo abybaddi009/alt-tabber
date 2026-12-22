@@ -232,10 +232,7 @@ class AltTabberApp(QObject):
         from .engine import ProviderUnavailable, build_providers
 
         self._previews = PreviewService(
-            enabled=lambda: bool(
-                self.config.palette.overview_enabled
-                or self.config.switcher.show_previews
-            ),
+            enabled=self._previews_enabled,
             permitted=self._previews_permitted,
         )
         self._palette = PaletteWindow(self.config, preview_service=self._previews)
@@ -316,15 +313,29 @@ class AltTabberApp(QObject):
             if self._tray is not None:
                 self._tray.show_message("Alt-Tabber", f"Hotkeys unavailable: {exc}")
         self._ensure_focus_monitor()
-        self._previews.capture_at_launch(
-            self._window_provider, order=self._wmru.order
+        if self._previews_enabled():
+            self._previews.capture_at_launch(
+                self._window_provider, order=self._wmru.order
+            )
+
+    def _previews_enabled(self) -> bool:
+        palette = getattr(self, "_palette", None)
+        wants_palette = bool(
+            palette is not None
+            and hasattr(palette, "_wants_previews")
+            and palette._wants_previews()
         )
+        return wants_palette or bool(self.config.switcher.show_previews)
 
     @Slot()
     def _show_palette(self) -> None:
+        if self._palette is None:
+            return
+        if self._palette.isVisible():
+            self._palette.hide_palette()
+            return
         self._hide_switcher_overlays()
-        if self._palette is not None:
-            self._palette.show_palette()
+        self._palette.show_palette()
 
     def _hide_switcher_overlays(self) -> None:
         if self._app_switcher is not None:
