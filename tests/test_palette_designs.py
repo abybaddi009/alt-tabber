@@ -1119,6 +1119,20 @@ def test_remember_search_is_not_written_to_disk(tmp_path) -> None:
 # ---------------------------------------------------------------------------
 
 
+def test_app_event_filter_only_installed_while_palette_is_visible(
+    qapp, monkeypatch
+) -> None:
+    pal, _wp, _ap = _show(qapp, monkeypatch, _config(), windows=_windows(2))
+    try:
+        assert pal._app_filter_installed is True
+        pal.hide_palette()
+        assert pal._app_filter_installed is False
+        pal.show_palette()
+        assert pal._app_filter_installed is True
+    finally:
+        _dispose(qapp, pal)
+
+
 @pytest.mark.parametrize("side", ["left", "top"])
 def test_dock_dismisses_on_escape_outside_click_selection_and_repeat(
     qapp, monkeypatch, side: str

@@ -161,6 +161,8 @@ class PaletteWindow(QWidget):
         self._dock_target = QPoint()
         self._dock_sg = None
         self._was_active = False
+        self._style_state: tuple | None = None
+        self._app_filter_installed = False
 
         self.setWindowFlags(
             Qt.FramelessWindowHint
@@ -223,9 +225,6 @@ class PaletteWindow(QWidget):
         self._root_layout = layout
 
         self._field.installEventFilter(self)
-        app = QApplication.instance()
-        if app is not None:
-            app.installEventFilter(self)
 
         self.setStyleSheet(self._panel_stylesheet())
         self.setAttribute(Qt.WA_TranslucentBackground, True)
@@ -413,6 +412,16 @@ class PaletteWindow(QWidget):
         tokens = self._tokens = Tokens()
         ov = self._overlay
         accent = ov.accent or tokens.accent
+        state = (
+            ov,
+            scale,
+            self._design(),
+            self._dock_side(),
+            self._icon_size(),
+        )
+        if state == self._style_state:
+            return
+        self._style_state = state
 
         self.setStyleSheet(self._panel_stylesheet())
         self._thumbs.set_overlay_palette(ov)
@@ -536,6 +545,7 @@ class PaletteWindow(QWidget):
             self._active_view, "set_hover_armed"
         ):
             self._active_view.set_hover_armed(False)
+        self._install_app_filter()
         self.show()
         self.raise_()
         self.activateWindow()
@@ -698,6 +708,22 @@ class PaletteWindow(QWidget):
             glass_overlay_palette(base) if self._glass_requested else base
         )
 
+    def _install_app_filter(self) -> None:
+        if self._app_filter_installed:
+            return
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
+            self._app_filter_installed = True
+
+    def _remove_app_filter(self) -> None:
+        if not self._app_filter_installed:
+            return
+        app = QApplication.instance()
+        if app is not None:
+            app.removeEventFilter(self)
+        self._app_filter_installed = False
+
     def _apply_glass_surface(self) -> None:
         if sys.platform != "darwin":
             return
@@ -717,6 +743,7 @@ class PaletteWindow(QWidget):
             self._apply_size_scale()
 
     def hide_palette(self) -> None:
+        self._remove_app_filter()
         self._refresh_timer.stop()
         self._preview_flush_timer.stop()
         if self._anim is not None:
@@ -730,6 +757,7 @@ class PaletteWindow(QWidget):
         paint_styled_background(self)
 
     def hideEvent(self, event) -> None:  # noqa: N802 - Qt override
+        self._remove_app_filter()
         if sys.platform == "darwin":
             from ..platform.macos.glass import apply_glass
 

@@ -427,6 +427,8 @@ class _ItemWidget(QFrame):
         btn.raise_()
 
     def set_selected(self, on: bool) -> None:
+        if self._selected == on:
+            return
         self._selected = on
         self._update_style()
 

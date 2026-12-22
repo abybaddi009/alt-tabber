@@ -285,8 +285,9 @@ class _OverviewGrid(QWidget):
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
 
     def set_overlay_palette(self, overlay: OverlayPalette) -> None:
-        if overlay != self._overlay:
-            self._tile_cache = {}  # tiles bake in their colors
+        if overlay == self._overlay:
+            return
+        self._tile_cache = {}  # tiles bake in their colors
         self._overlay = overlay
         self._container.setStyleSheet("#overviewBox{background:transparent;}")
         _transparent_scroll(self._scroll, overlay)
@@ -529,11 +530,15 @@ class ThumbnailsView(QWidget):
         self._list.setMaximumHeight(max(80, round(160 * scale)))
 
     def set_overlay_palette(self, overlay: OverlayPalette) -> None:
+        if overlay == self._overlay:
+            return
         self._overlay = overlay
         self._overview.set_overlay_palette(overlay)
         self._apply_style()
 
     def set_scale(self, scale: float) -> None:
+        if scale == self._scale:
+            return
         self._scale = scale
         self._overview.set_scale(scale)
         self._apply_style()
@@ -719,10 +724,12 @@ class _IconTile(QFrame):
             self._close_btn.clicked.connect(self.close_clicked.emit)
 
         self._title_px = title_px
-        self.set_overlay_palette(overlay)
+        self._update_style()
         self._update_close_visibility()
 
     def set_overlay_palette(self, overlay: OverlayPalette) -> None:
+        if overlay == self._overlay:
+            return
         self._overlay = overlay
         self._update_style()
 
@@ -822,6 +829,8 @@ class IconsView(QWidget):
         self._container.set_spacing(gap, gap)
 
     def set_overlay_palette(self, overlay: OverlayPalette) -> None:
+        if overlay == self._overlay:
+            return
         self._overlay = overlay
         _transparent_scroll(self._scroll, overlay)
         for tile in self._tiles:
@@ -1209,6 +1218,8 @@ class _ResultRow(QFrame):
         self._update_close_visibility()
 
     def set_overlay_palette(self, overlay: OverlayPalette) -> None:
+        if overlay == self._overlay:
+            return
         self._overlay = overlay
         self._apply_style()
 
@@ -1338,6 +1349,8 @@ class RowListView(QWidget):
         lay.addWidget(self._list)
 
     def set_overlay_palette(self, overlay: OverlayPalette) -> None:
+        if overlay == self._overlay:
+            return
         self._overlay = overlay
         self._apply_list_style()
         for row in self._rows:
@@ -1568,6 +1581,8 @@ class _DockTile(QFrame):
         self._update_close_visibility()
 
     def set_overlay_palette(self, overlay: OverlayPalette) -> None:
+        if overlay == self._overlay:
+            return
         self._overlay = overlay
         self._apply_style()
 
@@ -1661,6 +1676,8 @@ class DockHorizontalView(QWidget):
         _transparent_scroll(self._scroll, self._overlay)
 
     def set_overlay_palette(self, overlay: OverlayPalette) -> None:
+        if overlay == self._overlay:
+            return
         self._overlay = overlay
         self._apply_scroll_style()
         for tile in self._tiles:
@@ -1670,6 +1687,8 @@ class DockHorizontalView(QWidget):
         self._scale = scale
 
     def set_dock_metrics(self, metrics: DockMetrics, scale: float) -> None:
+        if metrics == self._metrics and scale == self._scale:
+            return
         self._metrics = metrics
         self._scale = scale
         self._apply_scroll_style()
