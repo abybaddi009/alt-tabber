@@ -84,6 +84,19 @@ def _sck_available() -> bool:
 _AX_GET_WINDOW = None
 _AX_GET_WINDOW_LOAD_FAILED = False
 
+# Private SkyLight bridge: reports which Spaces (desktops) a window belongs to.
+# Used to reject hidden placeholder windows that were never ordered into any
+# Space -- Teams keeps one titled "Microsoft Teams" alive off-screen, and
+# CGWindowListOptionAll reports it alongside the real window.
+_SLS_COPY_SPACES = None
+_SLS_DEFAULT_CONNECTION = None
+_SLS_CF_NUMBER_CREATE = None
+_SLS_CF_ARRAY_CREATE = None
+_SLS_CF_ARRAY_GET_COUNT = None
+_SLS_CF_RELEASE = None
+_SLS_CF_TYPE_ARRAY_CALLBACKS = None
+_SLS_LOAD_FAILED = False
+
 
 def _ax_get_window_fn():
     global _AX_GET_WINDOW, _AX_GET_WINDOW_LOAD_FAILED
@@ -102,6 +115,133 @@ def _ax_get_window_fn():
     except Exception:
         _AX_GET_WINDOW_LOAD_FAILED = True
     return _AX_GET_WINDOW
+
+
+def _sls_space_fns():
+    global _SLS_COPY_SPACES, _SLS_DEFAULT_CONNECTION
+    global _SLS_CF_NUMBER_CREATE, _SLS_CF_ARRAY_CREATE
+    global _SLS_CF_ARRAY_GET_COUNT, _SLS_CF_RELEASE
+    global _SLS_CF_TYPE_ARRAY_CALLBACKS, _SLS_LOAD_FAILED
+    if _SLS_LOAD_FAILED:
+        return None
+    if _SLS_COPY_SPACES is not None:
+        return (
+            _SLS_COPY_SPACES,
+            _SLS_DEFAULT_CONNECTION,
+            _SLS_CF_NUMBER_CREATE,
+            _SLS_CF_ARRAY_CREATE,
+            _SLS_CF_ARRAY_GET_COUNT,
+            _SLS_CF_RELEASE,
+            _SLS_CF_TYPE_ARRAY_CALLBACKS,
+        )
+    try:
+        import ctypes
+
+        sls = ctypes.CDLL(
+            "/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight"
+        )
+        cf = ctypes.CDLL(
+            "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
+        )
+        conn = sls._CGSDefaultConnection
+        conn.restype = ctypes.c_uint32
+        copy_spaces = sls.SLSCopySpacesForWindows
+        copy_spaces.restype = ctypes.c_void_p
+        copy_spaces.argtypes = [
+            ctypes.c_uint64,
+            ctypes.c_int,
+            ctypes.c_void_p,
+        ]
+        number_create = cf.CFNumberCreate
+        number_create.restype = ctypes.c_void_p
+        number_create.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_long,
+            ctypes.c_void_p,
+        ]
+        array_create = cf.CFArrayCreate
+        array_create.restype = ctypes.c_void_p
+        array_create.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_long,
+            ctypes.c_void_p,
+        ]
+        array_get_count = cf.CFArrayGetCount
+        array_get_count.restype = ctypes.c_long
+        array_get_count.argtypes = [ctypes.c_void_p]
+        release = cf.CFRelease
+        release.restype = None
+        release.argtypes = [ctypes.c_void_p]
+        callbacks = ctypes.addressof(
+            ctypes.c_int.in_dll(cf, "kCFTypeArrayCallBacks")
+        )
+        _SLS_COPY_SPACES = copy_spaces
+        _SLS_DEFAULT_CONNECTION = conn
+        _SLS_CF_NUMBER_CREATE = number_create
+        _SLS_CF_ARRAY_CREATE = array_create
+        _SLS_CF_ARRAY_GET_COUNT = array_get_count
+        _SLS_CF_RELEASE = release
+        _SLS_CF_TYPE_ARRAY_CALLBACKS = callbacks
+    except Exception:
+        _SLS_LOAD_FAILED = True
+        return None
+    return _sls_space_fns()
+
+
+def _window_on_any_space(window_id: int) -> bool | None:
+    """True if ``window_id`` belongs to a Space, False if to none.
+
+    Returns None when the private Space query is unavailable or fails, so
+    callers keep the window rather than dropping a real one.
+    """
+    fns = _sls_space_fns()
+    if fns is None:
+        return None
+    (
+        copy_spaces,
+        default_connection,
+        number_create,
+        array_create,
+        array_get_count,
+        release,
+        callbacks,
+    ) = fns
+    try:
+        import ctypes
+
+        number_value = ctypes.c_int64(window_id)
+        number = number_create(
+            None,
+            4,  # kCFNumberSInt64Type
+            ctypes.byref(number_value),
+        )
+        if not number:
+            return None
+        try:
+            values = (ctypes.c_void_p * 1)(number)
+            array = array_create(
+                None,
+                values,
+                1,
+                ctypes.c_void_p(callbacks),
+            )
+            if not array:
+                return None
+            try:
+                result = copy_spaces(default_connection(), 7, array)
+                if not result:
+                    return None
+                try:
+                    return array_get_count(result) > 0
+                finally:
+                    release(result)
+            finally:
+                release(array)
+        finally:
+            release(number)
+    except Exception:
+        return None
 
 
 def _ax_attr(element, attribute):
@@ -382,6 +522,16 @@ class MacWindowProvider(WindowProvider):
             if int(bounds.get("Width", 0)) < 60 or int(bounds.get("Height", 0)) < 60:
                 continue
             if (pid, title) in seen_pid_title:
+                continue
+            # Hidden placeholder/toolkit windows can pass all the filters
+            # above (titled, real-sized, alpha 1) while never having been
+            # placed in a Space; Teams keeps an 800x600 "Microsoft Teams"
+            # shell like that. If the window server says it belongs to no
+            # Space, it is not a switchable window to list.
+            if (
+                not info.get("kCGWindowIsOnscreen")
+                and _window_on_any_space(wid) is False
+            ):
                 continue
             name, bundle_id = app_info
             extra.append(
@@ -808,7 +958,13 @@ class MacWindowProvider(WindowProvider):
         # AX-cached window ref (from list_app_windows) takes priority.
         ref = self._ax_refs.get(window_id)
         if ref is not None:
-            return self._ax_raise_ref(ref)
+            if self._ax_raise_ref(ref):
+                return True
+            # A cached ref goes stale when the app orders its window out
+            # while keeping the NSWindow alive (e.g. Teams in the background)
+            # or replaces the window outright. Drop it and resolve/reopen the
+            # window through the regular path below.
+            self._ax_refs.pop(window_id, None)
         # Find the window info to get pid + title, then raise via AX and app.
         for w in self.list_windows():
             if w.window_id == window_id:
@@ -851,7 +1007,8 @@ class MacWindowProvider(WindowProvider):
                 app = NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
                 if app is not None:
                     self._activate_app(app)
-            AXUIElementPerformAction(ref, kAXRaiseAction)
+            if AXUIElementPerformAction(ref, kAXRaiseAction) != 0:
+                return False
             _ax_set_focused(ref)
             return True
         except Exception:
@@ -887,10 +1044,55 @@ class MacWindowProvider(WindowProvider):
         if app is not None:
             self._activate_app(app)
         raised = self._ax_raise_window(pid, cg_window_id, title)
-        if not raised and bundle_id:
-            # Fall back to activating the whole app.
-            return self.activate_app(bundle_id)
+        if not raised:
+            # The window is not in the app's AX tree. This happens for a
+            # window the app has ordered out while retaining it -- Teams keeps
+            # its chat window alive off-screen while running in the background.
+            # Plain app activation only moves the menu bar/Dock focus; an
+            # open/reopen event makes the app show its retained window again,
+            # the same path a Dock click takes.
+            if bundle_id:
+                if self._reopen_app(bundle_id, pid):
+                    return True
+                return self.activate_app(bundle_id)
+            return False
         return raised
+
+    def _reopen_app(self, bundle_id: str | None, pid: int | None = None) -> bool:
+        """Send a running app an open/reopen event so it shows its window.
+
+        NSRunningApplication.activateWithOptions_ brings the process forward
+        (menu bar, Dock) but does not order in a window the app has taken
+        off-screen itself. NSWorkspace's open/reopen event reaches
+        applicationShouldHandleReopen, which is what a Dock click does.
+        """
+        try:
+            from AppKit import (  # type: ignore
+                NSRunningApplication,
+                NSWorkspace,
+                NSWorkspaceOpenConfiguration,
+            )
+
+            ws = NSWorkspace.sharedWorkspace()
+            url = None
+            if pid is not None:
+                app = NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
+                if app is not None:
+                    url = app.bundleURL()
+            if url is None and bundle_id:
+                url = ws.URLForApplicationWithBundleIdentifier_(bundle_id)
+            if url is None:
+                return False
+            config = NSWorkspaceOpenConfiguration.configuration()
+            config.setActivates_(True)
+            config.setCreatesNewApplicationInstance_(False)
+            config.setAddsToRecentItems_(False)
+            ws.openApplicationAtURL_configuration_completionHandler_(
+                url, config, lambda _app, _error: None
+            )
+            return True
+        except Exception:
+            return False
 
     def _activate_app(self, app) -> None:
         try:
@@ -961,7 +1163,8 @@ class MacWindowProvider(WindowProvider):
                 kAXRaiseAction,
             )
 
-            AXUIElementPerformAction(best, kAXRaiseAction)
+            if AXUIElementPerformAction(best, kAXRaiseAction) != 0:
+                return False
             _ax_set_focused(best)
             return True
         except Exception:
